@@ -6,6 +6,7 @@ import os
 import glob
 import tarfile
 import shutil
+from copy import deepcopy
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -22,7 +23,7 @@ from astropy import units as u
 
 from photutils.background import Background2D, MedianBackground
 from photutils.detection import IRAFStarFinder
-from photutils.psf import extract_stars, EPSFBuilder, EPSFStars
+from photutils.psf import extract_stars, EPSFBuilder, EPSFStars, EPSFStar
 from photutils.background import MMMBackground, Background2D
 
 import matplotlib.pyplot as plt
@@ -361,6 +362,110 @@ def display_epsf(epsf, iteration=None, threshold_fraction=None):
         plt.title(f"ePSF Iter {iteration} (Thresh: {threshold_fraction})")
 
 
+def downsample_epsf(epsf, oversampling):
+    start_idx = oversampling // 2
+    native_epsf_data = epsf.data[
+        start_idx::oversampling, start_idx::oversampling
+    ]
+    return native_epsf_data
+
+
+def trim_epsf(epsf_data, trim=3):
+    trimmed_epsf_data = epsf_data.copy()
+    if (
+        trimmed_epsf_data.shape[0] > 2 * trim
+        and trimmed_epsf_data.shape[1] > 2 * trim
+    ):
+        trimmed_epsf_data[:trim, :] = 0.0
+        trimmed_epsf_data[-trim:, :] = 0.0
+        trimmed_epsf_data[:, :trim] = 0.0
+        trimmed_epsf_data[:, -trim:] = 0.0
+    return trimmed_epsf_data
+
+
+def mask_neighbors(
+    s_target,
+    all_sources,
+    wcs,
+    cutout_size,
+    dy_seg,
+    dx_seg,
+):
+    cutout_data = s_target.data.copy()
+    cutout_x, cutout_y = (
+        s_target.center[0],
+        s_target.center[1],
+    )  # center in original image
+
+    mask = np.zeros_like(cutout_data, dtype=bool)
+
+    # Mask neighbors using pixel coordinates computed from skycoords via WCS
+    all_sources_x, all_sources_y = extract_pixel_coords(all_sources, wcs)
+
+    for sx, sy in zip(all_sources_x, all_sources_y):
+        dist = np.hypot(sx - cutout_x, sy - cutout_y)
+
+        if 2 < dist < cutout_size:
+            # Neighbor found inside or near cutout.
+            # Shift the epsf segment mask to this neighbor's position relative to cutout center
+            dx, dy = int(round(sx - cutout_x)), int(round(sy - cutout_y))
+
+            center_y_cutout = cutout_data.shape[0] // 2
+            center_x_cutout = cutout_data.shape[1] // 2
+
+            neighbor_y = center_y_cutout + dy
+            neighbor_x = center_x_cutout + dx
+
+            mask_y = neighbor_y + dy_seg
+            mask_x = neighbor_x + dx_seg
+
+            valid_mask_idx = (
+                (mask_y >= 0)
+                & (mask_y < cutout_data.shape[0])
+                & (mask_x >= 0)
+                & (mask_x < cutout_data.shape[1])
+            )
+            mask[mask_y[valid_mask_idx], mask_x[valid_mask_idx]] = True
+    return mask
+
+
+def update_star_mask(mask, cutout_x, cutout_y, cutout_size, bkg_sub_data, wcs):
+    # Create an NDData object for extraction where ONLY the mask for this specific star is applied
+    y_min = max(0, int(round(cutout_y)) - cutout_size // 2)
+    x_min = max(0, int(round(cutout_x)) - cutout_size // 2)
+
+    # Map the local cutout mask back to the global mask coordinates
+    global_mask = np.zeros_like(bkg_sub_data, dtype=bool)
+    h = max(0, min(mask.shape[0], bkg_sub_data.shape[0] - y_min))
+    w = max(0, min(mask.shape[1], bkg_sub_data.shape[1] - x_min))
+    global_mask[y_min : y_min + h, x_min : x_min + w] = mask[:h, :w]
+
+    temp_nddata = NDData(data=bkg_sub_data, mask=global_mask, wcs=wcs)
+
+    single_coord = Table()
+    single_coord["skycoord"] = (
+        [wcs.pixel_to_world(cutout_x, cutout_y)] if wcs is not None else []
+    )
+    if wcs is None:
+        single_coord["x"] = [cutout_x]
+        single_coord["y"] = [cutout_y]
+
+    new_star_container = extract_stars(
+        temp_nddata, single_coord, size=cutout_size
+    )
+    return new_star_container
+
+
+def update_star_mask_v2(s, mask):
+    weights = np.ones_like(s.data) if s.weights is None else s.weights.copy()
+    weights[mask] = 0.0
+    new_star = deepcopy(s)
+    new_star.weights = weights
+    new_star.mask = weights <= 0.0
+    new_star.flux = new_star.estimate_flux()
+    return new_star
+
+
 def do_iteration(
     oversampling,
     threshold_fraction,
@@ -378,28 +483,16 @@ def do_iteration(
     )
 
     # Downsample the oversampled ePSF to native resolution for masking
-    start_idx = oversampling // 2
-    native_epsf_data = epsf.data[
-        start_idx::oversampling, start_idx::oversampling
-    ]
+    native_epsf_data = downsample_epsf(epsf, oversampling)
 
     # Trim the outer three pixels from the current epsf before determining the epsf_segment_mask
-    trimmed_epsf_data = native_epsf_data.copy()
-    trim = 3
-    if (
-        trimmed_epsf_data.shape[0] > 2 * trim
-        and trimmed_epsf_data.shape[1] > 2 * trim
-    ):
-        trimmed_epsf_data[:trim, :] = 0.0
-        trimmed_epsf_data[-trim:, :] = 0.0
-        trimmed_epsf_data[:, :trim] = 0.0
-        trimmed_epsf_data[:, -trim:] = 0.0
+    trimmed_epsf_data = trim_epsf(native_epsf_data, trim=3)
 
     # Get the central segment of the trimmed native ePSF
     epsf_segment_mask = get_epsf_segment(trimmed_epsf_data, threshold_fraction)
-    epsf_segment_y, epsf_segment_x = np.where(epsf_segment_mask)
 
     # Reference the mask coordinates to the peak pixel instead of strictly the center
+    epsf_segment_y, epsf_segment_x = np.where(epsf_segment_mask)
     py, px = np.unravel_index(
         np.argmax(native_epsf_data), native_epsf_data.shape
     )
@@ -410,74 +503,21 @@ def do_iteration(
     source_indices = []
 
     for s_idx, s in enumerate(valid_stars_list):
-        cutout_data = s.data.copy()
-        cutout_x, cutout_y = (
-            s.center[0],
-            s.center[1],
-        )  # center in original image
-
-        mask = np.zeros_like(cutout_data, dtype=bool)
-
-        # Mask neighbors using pixel coordinates computed from skycoords via WCS
-        all_sources_x, all_sources_y = extract_pixel_coords(all_sources, wcs)
-
-        for sx, sy in zip(all_sources_x, all_sources_y):
-            dist = np.hypot(sx - cutout_x, sy - cutout_y)
-
-            if 2 < dist < cutout_size:
-                # Neighbor found inside or near cutout.
-                # Shift the epsf segment mask to this neighbor's position relative to cutout center
-                dx, dy = int(round(sx - cutout_x)), int(round(sy - cutout_y))
-
-                center_y_cutout = cutout_data.shape[0] // 2
-                center_x_cutout = cutout_data.shape[1] // 2
-
-                neighbor_y = center_y_cutout + dy
-                neighbor_x = center_x_cutout + dx
-
-                mask_y = neighbor_y + dy_seg
-                mask_x = neighbor_x + dx_seg
-
-                valid_mask_idx = (
-                    (mask_y >= 0)
-                    & (mask_y < cutout_data.shape[0])
-                    & (mask_x >= 0)
-                    & (mask_x < cutout_data.shape[1])
-                )
-                mask[mask_y[valid_mask_idx], mask_x[valid_mask_idx]] = True
-
-        # Create an NDData object for extraction where ONLY the mask for this specific star is applied
-        y_min = max(0, int(round(cutout_y)) - cutout_size // 2)
-        x_min = max(0, int(round(cutout_x)) - cutout_size // 2)
-
-        global_mask = np.zeros_like(bkg_sub_data, dtype=bool)
-
-        # Map the local cutout mask back to the global mask coordinates
-        local_mask_y, local_mask_x = np.where(mask)
-        for my, mx in zip(local_mask_y, local_mask_x):
-            gy = y_min + my
-            gx = x_min + mx
-            if (
-                0 <= gy < bkg_sub_data.shape[0]
-                and 0 <= gx < bkg_sub_data.shape[1]
-            ):
-                global_mask[gy, gx] = True
-
-        temp_nddata = NDData(data=bkg_sub_data, mask=global_mask, wcs=wcs)
-        single_coord = Table()
-        single_coord["skycoord"] = (
-            [wcs.pixel_to_world(cutout_x, cutout_y)] if wcs is not None else []
+        mask = mask_neighbors(
+            s,
+            all_sources,
+            wcs,
+            cutout_size,
+            dy_seg,
+            dx_seg,
         )
-        if wcs is None:
-            single_coord["x"] = [cutout_x]
-            single_coord["y"] = [cutout_y]
+        # new_star_container = update_star_mask(
+        #     mask, cutout_x, cutout_y, cutout_size, bkg_sub_data, wcs
+        # )
+        new_star_container = update_star_mask_v2(s, mask)
 
-        new_star_container = extract_stars(
-            temp_nddata, single_coord, size=cutout_size
-        )
-
-        if new_star_container is not None and len(new_star_container) > 0:
-            star_obj = new_star_container[0]
+        if np.sum(new_star_container.weights) > 0:
+            star_obj = new_star_container
             star_mask = (
                 star_obj.mask
                 if star_obj.mask is not None
@@ -493,7 +533,7 @@ def do_iteration(
                 not star_mask[cy, cx]
                 and np.sum(~star_mask) >= 0.3 * star_obj.data.size
             ):
-                new_valid_stars_list.extend(star_obj)
+                new_valid_stars_list.append(star_obj)
                 source_indices.append(s_idx)
 
     if not new_valid_stars_list:
@@ -703,35 +743,34 @@ def build_epsf_for_band(
 # =============================================================================
 
 
-# First19 galaxies
-first19_galaxies = [
-    "ic5332",
-    # "ngc0628",
-    # "ngc1087",
-    # "ngc1300",
-    # "ngc1365",
-    # "ngc1385",
-    # "ngc1433",
-    # "ngc1512",
-    # "ngc1566",
-    # "ngc1672",
-    # "ngc2835",
-    # "ngc3351",
-    # "ngc3627",
-    # "ngc4254",
-    # "ngc4303",
-    # "ngc4321",
-    # "ngc4535",
-    # "ngc5068",
-    # "ngc7496",
-]
-
 if __name__ == "__main__":
     tar_filename = "all_epsf_files.tar.gz"
     local_tar_path = os.path.join(wdir, f"content/")
     if not os.path.exists(local_tar_path):
         os.makedirs(local_tar_path, exist_ok=True)
     local_tar_path = os.path.join(local_tar_path, tar_filename)
+    # First19 galaxies
+    first19_galaxies = [
+        "ic5332",
+        # "ngc0628",
+        # "ngc1087",
+        # "ngc1300",
+        # "ngc1365",
+        # "ngc1385",
+        # "ngc1433",
+        # "ngc1512",
+        # "ngc1566",
+        # "ngc1672",
+        # "ngc2835",
+        # "ngc3351",
+        # "ngc3627",
+        # "ngc4254",
+        # "ngc4303",
+        # "ngc4321",
+        # "ngc4535",
+        # "ngc5068",
+        # "ngc7496",
+    ]
 
     nircam_sw_filters = [
         "F070W",
