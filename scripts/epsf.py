@@ -241,8 +241,37 @@ def detect_and_classify_sources(
 
 
 class CustomEPSFBuilder:
-    def __init__(self):
-        pass
+    def __init__(
+        self, star_coords, all_clean_sources, best_sources, img, err_data, w
+    ):
+        self.star_coords = star_coords
+        self.all_clean_sources = all_clean_sources
+        self.best_sources = best_sources
+        self.img = img
+        self.err_data = err_data
+        self.w = w
+
+    def from_file(self, filepath):
+        result = load_data(filepath)
+        if result is None:
+            print(f"Could not find 2D image data in {filepath}. Skipping.")
+            return None
+        img, err_data, w = result
+
+        result = prepare_stars_for_extraction(img, err_data, w, band)
+        if result is None:
+            print(
+                f"No suitable point sources found for stacking in {band}. Skipping."
+            )
+            return None
+        else:
+            print(
+                f"Found {result[-1]} suitable point sources for stacking in {band}."
+            )
+        star_coords, all_clean_sources, best_sources, _ = result
+        return cls(
+            star_coords, all_clean_sources, best_sources, img, err_data, w
+        )
 
 
 class CustomEPSFBuilderQA:
@@ -1024,25 +1053,21 @@ if __name__ == "__main__":
             print(f"\nProcessing {band} with point-source detection...")
 
             try:
-                result = load_data(filepath)
-                if result is None:
-                    print(
-                        f"Could not find 2D image data in {filepath}. Skipping."
-                    )
+                builder = CustomEPSFBuilder.from_file(filepath)
+                if builder is None:
                     continue
-                img, err_data, w = result
 
-                result = prepare_stars_for_extraction(img, err_data, w, band)
-                if result is None:
-                    print(
-                        f"No suitable point sources found for stacking in {band}. Skipping."
-                    )
-                    continue
-                else:
-                    print(
-                        f"Found {result[-1]} suitable point sources for stacking in {band}."
-                    )
-                star_coords, all_clean_sources, best_sources, _ = result
+                # TODO: to be a part of configuration
+                img, err_data, w = (
+                    builder.img,
+                    builder.err_data,
+                    builder.wcs,
+                )
+                star_coords, all_clean_sources, best_sources = (
+                    builder.star_coords,
+                    builder.all_clean_sources,
+                    builder.best_sources,
+                )
 
                 # TODO: should be a part of configuration
                 cutout_size = 31 if band in nircam_sw_filters else 19
@@ -1086,6 +1111,7 @@ if __name__ == "__main__":
                 print(
                     f"Saving {band} ePSF downsampled to native resolution..."
                 )
+
                 save_epsf_data(
                     epsf,
                     native_pixel_scale,
@@ -1108,6 +1134,8 @@ if __name__ == "__main__":
                         wdir, f"{galaxy}_epsf_{band}_native_bkgsub.fits"
                     ),
                 )
+                # builder.build_epsf()
+                # builder.save_results(wdir, galaxy, band)
 
             except Exception as e:
                 print(f"Error processing {band} for {galaxy}: {e}")
