@@ -23,7 +23,12 @@ from astropy import units as u
 
 from photutils.background import Background2D, MedianBackground
 from photutils.detection import IRAFStarFinder
-from photutils.psf import extract_stars, EPSFBuilder, EPSFStars, EPSFStar
+from photutils.psf import (
+    extract_stars,
+    EPSFBuilder,
+    EPSFStars,
+    EPSFStar,
+)
 from photutils.background import MMMBackground, Background2D
 
 import matplotlib.pyplot as plt
@@ -235,6 +240,16 @@ def detect_and_classify_sources(
     return cat1_sources, cat2_sources, cat3_sources
 
 
+class CustomEPSFBuilder:
+    def __init__(self):
+        pass
+
+
+class CustomEPSFBuilderQA:
+    def __init__(self):
+        pass
+
+
 def get_epsf_segment(epsf_data, threshold_fraction):
     """
     Returns a boolean mask of the ePSF segment containing the peak and
@@ -385,11 +400,11 @@ def trim_epsf(epsf_data, trim=3):
 
 def mask_neighbors(
     s_target,
-    all_sources,
-    wcs,
     cutout_size,
     dy_seg,
     dx_seg,
+    all_sources_x,
+    all_sources_y,
 ):
     cutout_data = s_target.data.copy()
     cutout_x, cutout_y = (
@@ -397,65 +412,36 @@ def mask_neighbors(
         s_target.center[1],
     )  # center in original image
 
-    mask = np.zeros_like(cutout_data, dtype=bool)
-
     # Mask neighbors using pixel coordinates computed from skycoords via WCS
-    all_sources_x, all_sources_y = extract_pixel_coords(all_sources, wcs)
+    dist = np.hypot(all_sources_x - cutout_x, all_sources_y - cutout_y)
+    distance_mask = (dist > 2) & (dist < cutout_size)
+    selected_sources_x = all_sources_x[distance_mask]
+    selected_sources_y = all_sources_y[distance_mask]
 
-    for sx, sy in zip(all_sources_x, all_sources_y):
-        dist = np.hypot(sx - cutout_x, sy - cutout_y)
+    mask = np.zeros_like(cutout_data, dtype=bool)
+    # Neighbor found inside or near cutout.
+    for sx, sy in zip(selected_sources_x, selected_sources_y):
+        # Shift the epsf segment mask to this neighbor's position relative to cutout center
+        dx, dy = int(round(sx - cutout_x)), int(round(sy - cutout_y))
 
-        if 2 < dist < cutout_size:
-            # Neighbor found inside or near cutout.
-            # Shift the epsf segment mask to this neighbor's position relative to cutout center
-            dx, dy = int(round(sx - cutout_x)), int(round(sy - cutout_y))
+        center_y_cutout = cutout_data.shape[0] // 2
+        center_x_cutout = cutout_data.shape[1] // 2
 
-            center_y_cutout = cutout_data.shape[0] // 2
-            center_x_cutout = cutout_data.shape[1] // 2
+        neighbor_y = center_y_cutout + dy
+        neighbor_x = center_x_cutout + dx
 
-            neighbor_y = center_y_cutout + dy
-            neighbor_x = center_x_cutout + dx
+        mask_y = neighbor_y + dy_seg
+        mask_x = neighbor_x + dx_seg
 
-            mask_y = neighbor_y + dy_seg
-            mask_x = neighbor_x + dx_seg
+        valid_mask_idx = (
+            (mask_y >= 0)
+            & (mask_y < cutout_data.shape[0])
+            & (mask_x >= 0)
+            & (mask_x < cutout_data.shape[1])
+        )
+        mask[mask_y[valid_mask_idx], mask_x[valid_mask_idx]] = True
 
-            valid_mask_idx = (
-                (mask_y >= 0)
-                & (mask_y < cutout_data.shape[0])
-                & (mask_x >= 0)
-                & (mask_x < cutout_data.shape[1])
-            )
-            mask[mask_y[valid_mask_idx], mask_x[valid_mask_idx]] = True
     return mask
-
-
-def update_star_mask_old(
-    mask, cutout_x, cutout_y, cutout_size, bkg_sub_data, wcs
-):
-    # Create an NDData object for extraction where ONLY the mask for this specific star is applied
-    y_min = max(0, int(round(cutout_y)) - cutout_size // 2)
-    x_min = max(0, int(round(cutout_x)) - cutout_size // 2)
-
-    # Map the local cutout mask back to the global mask coordinates
-    global_mask = np.zeros_like(bkg_sub_data, dtype=bool)
-    h = max(0, min(mask.shape[0], bkg_sub_data.shape[0] - y_min))
-    w = max(0, min(mask.shape[1], bkg_sub_data.shape[1] - x_min))
-    global_mask[y_min : y_min + h, x_min : x_min + w] = mask[:h, :w]
-
-    temp_nddata = NDData(data=bkg_sub_data, mask=global_mask, wcs=wcs)
-
-    single_coord = Table()
-    single_coord["skycoord"] = (
-        [wcs.pixel_to_world(cutout_x, cutout_y)] if wcs is not None else []
-    )
-    if wcs is None:
-        single_coord["x"] = [cutout_x]
-        single_coord["y"] = [cutout_y]
-
-    new_star_container = extract_stars(
-        temp_nddata, single_coord, size=cutout_size
-    )
-    return new_star_container
 
 
 def update_star_mask(s, mask):
@@ -488,14 +474,54 @@ def validate_star(star_obj):
     return False
 
 
-def define_peak_centered_grid(epsf_segment_mask, native_epsf_data):
+def define_star_mask(epsf, oversampling, threshold_fraction):
+    # Downsample the oversampled ePSF to native resolution for masking
+    native_epsf_data = downsample_epsf(epsf, oversampling)
+    # Trim the outer three pixels from the current epsf before determining the epsf_segment_mask
+    trimmed_epsf_data = trim_epsf(native_epsf_data, trim=3)
+    # Get the central segment of the trimmed native ePSF
+    epsf_segment_mask = get_epsf_segment(trimmed_epsf_data, threshold_fraction)
+    # Reference the mask coordinates to the peak pixel instead of strictly the center
+
     epsf_segment_y, epsf_segment_x = np.where(epsf_segment_mask)
     py, px = np.unravel_index(
         np.argmax(native_epsf_data), native_epsf_data.shape
     )
+
     dy_seg = epsf_segment_y - py
     dx_seg = epsf_segment_x - px
     return dy_seg, dx_seg
+
+
+def subtract_background(image_data, cutout_size):
+    bkg_estimator = MMMBackground()
+    bkg = Background2D(
+        image_data,
+        (round(cutout_size / 3.0), round(cutout_size / 3.0)),
+        filter_size=(3, 3),
+        bkg_estimator=bkg_estimator,
+    )
+
+    bkg_sub_data = image_data - bkg.background
+    return bkg_sub_data
+
+
+def filter_invalid_stars(stars):
+    # Filter out heavily saturated stars
+    valid_stars_list = [s for s in stars if np.max(s.data) < 50000]
+    if not valid_stars_list:
+        raise ValueError(
+            "No valid stars found after filtering for saturation."
+        )
+
+    # Filter out any stars that have exactly 0.0 values anywhere in their cutout
+    valid_stars_list = [s for s in valid_stars_list if np.any(s.data > 0.0)]
+    if not valid_stars_list:
+        raise ValueError(
+            "No valid stars found after filtering for zero values."
+        )
+
+    return valid_stars_list
 
 
 def do_iteration(
@@ -514,27 +540,23 @@ def do_iteration(
         f"Iteration {iteration}: Masking neighbors with threshold {threshold_fraction}x peak..."
     )
 
-    # Downsample the oversampled ePSF to native resolution for masking
-    native_epsf_data = downsample_epsf(epsf, oversampling)
-    # Trim the outer three pixels from the current epsf before determining the epsf_segment_mask
-    trimmed_epsf_data = trim_epsf(native_epsf_data, trim=3)
-    # Get the central segment of the trimmed native ePSF
-    epsf_segment_mask = get_epsf_segment(trimmed_epsf_data, threshold_fraction)
-    # Reference the mask coordinates to the peak pixel instead of strictly the center
-    dy_seg, dx_seg = define_peak_centered_grid(
-        epsf_segment_mask, native_epsf_data
-    )
+    # define the epsf segment mask for neighbor masking
+    dy_seg, dx_seg = define_star_mask(epsf, oversampling, threshold_fraction)
 
     new_valid_stars_list = []
     source_indices = []
+
+    # find pixel coordinates of all sources for masking
+    all_sources_x, all_sources_y = extract_pixel_coords(all_sources, wcs)
+
     for s_idx, s in enumerate(valid_stars_list):
         updated_mask = mask_neighbors(
             s,
-            all_sources,
-            wcs,
             cutout_size,
             dy_seg,
             dx_seg,
+            all_sources_x=all_sources_x,
+            all_sources_y=all_sources_y,
         )
         star_obj = update_star_mask(s, updated_mask)
         valid = validate_star(star_obj)
@@ -606,37 +628,6 @@ def save_data(
     )
     matched_table.write(table_out_name, format="fits", overwrite=True)
     print(f"Saved corresponding matched sources to: {table_out_name}")
-
-
-def filter_invalid_stars(stars):
-    # Filter out heavily saturated stars
-    valid_stars_list = [s for s in stars if np.max(s.data) < 50000]
-    if not valid_stars_list:
-        raise ValueError(
-            "No valid stars found after filtering for saturation."
-        )
-
-    # Filter out any stars that have exactly 0.0 values anywhere in their cutout
-    valid_stars_list = [s for s in valid_stars_list if np.any(s.data > 0.0)]
-    if not valid_stars_list:
-        raise ValueError(
-            "No valid stars found after filtering for zero values."
-        )
-
-    return valid_stars_list
-
-
-def subtract_background(image_data, cutout_size):
-    bkg_estimator = MMMBackground()
-    bkg = Background2D(
-        image_data,
-        (round(cutout_size / 3.0), round(cutout_size / 3.0)),
-        filter_size=(3, 3),
-        bkg_estimator=bkg_estimator,
-    )
-
-    bkg_sub_data = image_data - bkg.background
-    return bkg_sub_data
 
 
 def build_epsf_for_band(
@@ -743,6 +734,174 @@ def build_epsf_for_band(
     return epsf, fitted_stars
 
 
+def load_data(filepath):
+    with fits.open(filepath) as hdul:
+        # Locate science image and header (scans for 'SCI' or first non-empty 2D data)
+        img = None
+        hdr = None
+        w = None
+
+        for hdu in hdul:
+            if hdu.data is not None and hdu.data.ndim == 2:
+                if hdu.name and "SCI" in hdu.name.upper():
+                    img = np.nan_to_num(hdu.data, nan=0.0)
+                    hdr = hdu.header
+                    break
+
+            if img is None:
+                for hdu in hdul:
+                    if hdu.data is not None and hdu.data.ndim == 2:
+                        img = np.nan_to_num(hdu.data, nan=0.0)
+                        hdr = hdu.header
+                        break
+
+            if img is None:
+                return None
+
+            w = WCS(hdr)
+
+            # Try to extract the official instrument ERR (error) extension
+            err_data = None
+            for hdu in hdul:
+                if (
+                    hdu.name
+                    and "ERR" in hdu.name.upper()
+                    and hdu.data is not None
+                ):
+                    err_data = np.nan_to_num(hdu.data, nan=0.0)
+                    print(f"Found error extension: {hdu.name}")
+                    break
+            if err_data is None and len(hdul) > 1:
+                # Fallback to check other extensions for 2D error maps
+                for hdu in hdul:
+                    if (
+                        hdu.data is not None
+                        and hdu.data.ndim == 2
+                        and hdu.name
+                        and "ERR" in hdu.name.upper()
+                    ):
+                        err_data = np.nan_to_num(hdu.data, nan=0.0)
+                        print(f"Found error extension: {hdu.name}")
+                        break
+    return img, err_data, w
+
+
+def prepare_stars_for_extraction(img, err_data, w, band):
+    # Detect and categorize point sources on the image with ERR data if available
+    cat1, cat2, cat3 = detect_and_classify_sources(
+        img, err_data=err_data, wcs=w
+    )
+
+    if len(cat1) == 0:
+        return None
+    # Concatenate Cat 1 and Cat 2 together for masking purposes during ePSF build
+    all_clean_sources = vstack([cat1, cat2, cat3], join_type="outer")
+    # Standardize the coordinate key for photutils to lowercase 'skycoord'
+    positions = SkyCoord(
+        ra=all_clean_sources["PHANGS_RA"],
+        dec=all_clean_sources["PHANGS_DEC"],
+    )
+    all_clean_sources["skycoord"] = positions
+
+    # Now for the cat1 sources being used for the epsf stack
+    star_coords = cat1.copy()
+    positions = SkyCoord(
+        ra=star_coords["PHANGS_RA"], dec=star_coords["PHANGS_DEC"]
+    )
+    star_coords["skycoord"] = positions
+    valid_sources = star_coords.copy()
+    valid_sources.sort("peak")
+    valid_sources.reverse()
+    # Take at most 250 sources for stacking
+    best_sources = valid_sources[:250]
+    star_coords = Table()
+    star_coords["skycoord"] = best_sources["skycoord"]
+    return star_coords, all_clean_sources, best_sources, len(cat1)
+
+
+def get_fake_wcs(epsf_shape, scale):
+    fake_wcs = WCS(naxis=2)
+    fake_wcs.wcs.crpix = [
+        epsf_shape[1] / 2.0 + 0.5,
+        epsf_shape[0] / 2.0 + 0.5,
+    ]
+    fake_wcs.wcs.crval = [0.0, 0.0]
+    fake_wcs.wcs.cdelt = [-scale / 3600.0, scale / 3600.0]
+    fake_wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    return fake_wcs
+
+
+def get_fake_header(epsf_shape, native_pixel_scale, oversampling_factor=1):
+    hdr = fits.Header()
+    scale = native_pixel_scale / oversampling_factor
+    hdr["PIXSCALE"] = (scale, "Pixel scale in arcsec/pixel")
+    fake_wcs = get_fake_wcs(epsf_shape, scale)
+    hdr.update(fake_wcs.to_header())
+    return hdr
+
+
+def save_epsf_data(
+    epsf,
+    native_pixel_scale,
+    oversampling_factor=1,
+    normalize=False,
+    downsample=False,
+    filename=None,
+):
+    if downsample:
+        psf = downsample_epsf(epsf, oversampling_factor)
+        oversampling_factor = 1  # Reset to 1
+    else:
+        if isinstance(epsf, np.ndarray):
+            psf = epsf.copy()
+        else:
+            psf = epsf.data.copy()
+
+    if normalize:
+        # Normalize the native PSF
+        psf = psf / np.sum(psf) if np.sum(psf) > 0 else psf
+
+    hdr = get_fake_header(
+        psf.data.shape, native_pixel_scale, oversampling_factor
+    )
+
+    fits.writeto(
+        filename,
+        psf,
+        header=hdr,
+        overwrite=True,
+    )
+
+
+def subtract_bkg_from_epsf(epsf, native_pixel_scale, oversampling_factor):
+    native_psf = downsample_epsf(epsf, oversampling_factor)
+    pixel_scale_arcsec = native_pixel_scale
+
+    cy, cx = (
+        native_psf.shape[0] / 2.0 - 0.5,
+        native_psf.shape[1] / 2.0 - 0.5,
+    )
+    y_grid, x_grid = np.mgrid[0 : native_psf.shape[0], 0 : native_psf.shape[1]]
+    dist_arcsec = np.hypot(x_grid - cx, y_grid - cy) * pixel_scale_arcsec
+
+    # 20 WFC3 pixels here
+    outer_mask = dist_arcsec > (20.0 * 0.03962)
+    if np.any(outer_mask):
+        bkg_mean, _, _ = sigma_clipped_stats(
+            native_psf[outer_mask], sigma=3.0, maxiters=10
+        )
+        native_psf_bkgsub = native_psf - bkg_mean
+    else:
+        native_psf_bkgsub = native_psf.copy()
+
+    # re-establish unity-sum following sky removal
+    bkgsub_sum = np.sum(native_psf_bkgsub)
+    if bkgsub_sum != 0:
+        native_psf_bkgsub /= bkgsub_sum
+
+    return native_psf_bkgsub
+
+
 # =============================================================================
 # MAIN EXECUTION
 # =============================================================================
@@ -810,6 +969,7 @@ if __name__ == "__main__":
         "F470N",
         "F480M",
     ]
+    oversampling_factor = 2
 
     for galaxy in first19_galaxies:
         print(f"\n========================================")
@@ -818,10 +978,11 @@ if __name__ == "__main__":
 
         band_patterns = {
             "F200W": os.path.join(wdir, f"*{galaxy}*[Ff]200[Ww]*.fits"),
-            # "F300M": os.path.join(wdir, f"*{galaxy}*[Ff]300[Mm]*.fits"),
-            # "F335M": os.path.join(wdir, f"*{galaxy}*[Ff]335[Mm]*.fits"),
+            "F300M": os.path.join(wdir, f"*{galaxy}*[Ff]300[Mm]*.fits"),
+            "F335M": os.path.join(wdir, f"*{galaxy}*[Ff]335[Mm]*.fits"),
         }
 
+        # TODO: Dangerous behavior
         # Remove any existing epsf output files
         wipefiles = glob.glob(os.path.join(wdir, f"*{galaxy}*epsf*"))
         for f in wipefiles:
@@ -847,8 +1008,6 @@ if __name__ == "__main__":
             if os.path.exists(tar_file):
                 os.system(f"cd {wdir} && tar -xf {tar_file}")
 
-        oversampling_factor = 2
-
         for band, pattern in list(band_patterns.items()):
             files = [
                 f
@@ -865,98 +1024,27 @@ if __name__ == "__main__":
             print(f"\nProcessing {band} with point-source detection...")
 
             try:
-                with fits.open(filepath) as hdul:
-                    # Locate science image and header (scans for 'SCI' or first non-empty 2D data)
-                    img = None
-                    hdr = None
-                    w = None
+                result = load_data(filepath)
+                if result is None:
+                    print(
+                        f"Could not find 2D image data in {filepath}. Skipping."
+                    )
+                    continue
+                img, err_data, w = result
 
-                    for hdu in hdul:
-                        if hdu.data is not None and hdu.data.ndim == 2:
-                            if hdu.name and "SCI" in hdu.name.upper():
-                                img = np.nan_to_num(hdu.data, nan=0.0)
-                                hdr = hdu.header
-                                break
-
-                    if img is None:
-                        for hdu in hdul:
-                            if hdu.data is not None and hdu.data.ndim == 2:
-                                img = np.nan_to_num(hdu.data, nan=0.0)
-                                hdr = hdu.header
-                                break
-
-                    if img is None:
-                        print(
-                            f"Could not find 2D image data in {filepath}. Skipping."
-                        )
-                        continue
-
-                    w = WCS(hdr)
-
-                    # Try to extract the official instrument ERR (error) extension
-                    err_data = None
-                    for hdu in hdul:
-                        if (
-                            hdu.name
-                            and "ERR" in hdu.name.upper()
-                            and hdu.data is not None
-                        ):
-                            err_data = np.nan_to_num(hdu.data, nan=0.0)
-                            print(f"Found error extension: {hdu.name}")
-                            break
-                    if err_data is None and len(hdul) > 1:
-                        # Fallback to check other extensions for 2D error maps
-                        for hdu in hdul:
-                            if (
-                                hdu.data is not None
-                                and hdu.data.ndim == 2
-                                and hdu.name
-                                and "ERR" in hdu.name.upper()
-                            ):
-                                err_data = np.nan_to_num(hdu.data, nan=0.0)
-                                print(f"Found error extension: {hdu.name}")
-                                break
-
-                # Detect and categorize point sources on the image with ERR data if available
-                cat1, cat2, cat3 = detect_and_classify_sources(
-                    img, err_data=err_data, wcs=w
-                )
-
-                if len(cat1) == 0:
+                result = prepare_stars_for_extraction(img, err_data, w, band)
+                if result is None:
                     print(
                         f"No suitable point sources found for stacking in {band}. Skipping."
                     )
                     continue
                 else:
                     print(
-                        f"Found {len(cat1)} suitable point sources for stacking in {band}."
+                        f"Found {result[-1]} suitable point sources for stacking in {band}."
                     )
+                star_coords, all_clean_sources, best_sources, _ = result
 
-                # Concatenate Cat 1 and Cat 2 together for masking purposes during ePSF build
-                all_clean_sources = vstack(
-                    [cat1, cat2, cat3], join_type="outer"
-                )
-                # Standardize the coordinate key for photutils to lowercase 'skycoord'
-                positions = SkyCoord(
-                    ra=all_clean_sources["PHANGS_RA"],
-                    dec=all_clean_sources["PHANGS_DEC"],
-                )
-                all_clean_sources["skycoord"] = positions
-
-                # Now for the cat1 sources being used for the epsf stack
-                star_coords = cat1.copy()
-                positions = SkyCoord(
-                    ra=star_coords["PHANGS_RA"], dec=star_coords["PHANGS_DEC"]
-                )
-                star_coords["skycoord"] = positions
-                valid_sources = star_coords.copy()
-                valid_sources.sort("peak")
-                valid_sources.reverse()
-                # Take at most 250 sources for stacking
-                best_sources = valid_sources[:250]
-                star_coords = Table()
-                star_coords["skycoord"] = best_sources["skycoord"]
-
+                # TODO: should be a part of configuration
                 cutout_size = 31 if band in nircam_sw_filters else 19
                 native_pixel_scale = (
                     0.031 if band in nircam_sw_filters else 0.063
@@ -974,112 +1062,51 @@ if __name__ == "__main__":
                     oversampling=oversampling_factor,
                     wdir=wdir,
                 )
-
-                # Construct fake WCS and header for oversampled image
-                os_scale = native_pixel_scale / oversampling_factor
-                hdr_os = fits.Header()
-                hdr_os["PIXSCALE"] = (os_scale, "Pixel scale in arcsec/pixel")
-                fake_wcs_os = WCS(naxis=2)
-                fake_wcs_os.wcs.crpix = [
-                    epsf.data.shape[1] / 2.0 + 0.5,
-                    epsf.data.shape[0] / 2.0 + 0.5,
-                ]
-                fake_wcs_os.wcs.crval = [0.0, 0.0]
-                fake_wcs_os.wcs.cdelt = [-os_scale / 3600.0, os_scale / 3600.0]
-                fake_wcs_os.wcs.ctype = ["RA---TAN", "DEC--TAN"]
-                hdr_os.update(fake_wcs_os.to_header())
-
-                # Save the oversampled PSF for inspection
-                fits.writeto(
-                    os.path.join(
-                        wdir,
-                        f"{galaxy}_epsf_{band}_oversampled{oversampling_factor}.fits",
-                    ),
-                    epsf.data,
-                    header=hdr_os,
-                    overwrite=True,
-                )
-
-                # Downsample ePSF back to native pixel resolution
-                print(f"Downsampling {band} ePSF to native resolution...")
-                start_idx = oversampling_factor // 2
-                native_psf = epsf.data[
-                    start_idx::oversampling_factor,
-                    start_idx::oversampling_factor,
-                ]
-
-                # Normalize the native PSF
-                psf_sum = np.sum(native_psf)
-                if psf_sum > 0:
-                    native_psf /= psf_sum
-
-                # Construct fake WCS and header for native image
-                hdr_nat = fits.Header()
-                hdr_nat["PIXSCALE"] = (
-                    os.path.join(wdir, f"{galaxy}_epsf_{band}_native.fits"),
-                    "Pixel scale in arcsec/pixel",
-                )
-                fake_wcs_nat = WCS(naxis=2)
-                fake_wcs_nat.wcs.crpix = [
-                    native_psf.shape[1] / 2.0 + 0.5,
-                    native_psf.shape[0] / 2.0 + 0.5,
-                ]
-                fake_wcs_nat.wcs.crval = [0.0, 0.0]
-                fake_wcs_nat.wcs.cdelt = [
-                    -native_pixel_scale / 3600.0,
-                    native_pixel_scale / 3600.0,
-                ]
-                fake_wcs_nat.wcs.ctype = ["RA---TAN", "DEC--TAN"]
-                hdr_nat.update(fake_wcs_nat.to_header())
-
-                # Save the native PSF
-                fits.writeto(
-                    os.path.join(wdir, f"{galaxy}_epsf_{band}_native.fits"),
-                    native_psf,
-                    header=hdr_nat,
-                    overwrite=True,
-                )
-
                 # --- Create background-subtracted native PSF ---
                 # --- consistent with Deger+22 assumption of all cluster flux at r<= 20 WFC3 pix ---
                 print(
                     f"Computing background-subtracted native PSF for {band}..."
                 )
-                pixel_scale_arcsec = native_pixel_scale
-
-                cy, cx = (
-                    native_psf.shape[0] / 2.0 - 0.5,
-                    native_psf.shape[1] / 2.0 - 0.5,
-                )
-                y_grid, x_grid = np.mgrid[
-                    0 : native_psf.shape[0], 0 : native_psf.shape[1]
-                ]
-                dist_arcsec = (
-                    np.hypot(x_grid - cx, y_grid - cy) * pixel_scale_arcsec
+                native_psf_bkgsub = subtract_bkg_from_epsf(
+                    epsf, native_pixel_scale, oversampling_factor
                 )
 
-                # 20 WFC3 pixels here
-                outer_mask = dist_arcsec > (20.0 * 0.03962)
-                if np.any(outer_mask):
-                    bkg_mean, _, _ = sigma_clipped_stats(
-                        native_psf[outer_mask], sigma=3.0, maxiters=10
-                    )
-                    native_psf_bkgsub = native_psf - bkg_mean
-                else:
-                    native_psf_bkgsub = native_psf.copy()
+                # Construct fake WCS and header for oversampled image
+                print(f"Saving {band} oversampled ePSF...")
+                save_epsf_data(
+                    epsf,
+                    native_pixel_scale,
+                    oversampling_factor,
+                    filename=os.path.join(
+                        wdir,
+                        f"{galaxy}_epsf_{band}_oversampled{oversampling_factor}.fits",
+                    ),
+                )
 
-                # re-establish unity-sum following sky removal
-                bkgsub_sum = np.sum(native_psf_bkgsub)
-                if bkgsub_sum != 0:
-                    native_psf_bkgsub /= bkgsub_sum
+                print(
+                    f"Saving {band} ePSF downsampled to native resolution..."
+                )
+                save_epsf_data(
+                    epsf,
+                    native_pixel_scale,
+                    oversampling_factor=oversampling_factor,
+                    normalize=True,
+                    downsample=True,
+                    filename=os.path.join(
+                        wdir, f"{galaxy}_epsf_{band}_native.fits"
+                    ),
+                )
 
-                fits.writeto(
-                    os.path.join(
+                print(
+                    f"Saving {band} bkg-sub ePSF downsampled to native resolution..."
+                )
+                save_epsf_data(
+                    native_psf_bkgsub,
+                    native_pixel_scale,
+                    oversampling_factor=1,  # Already downsampled
+                    filename=os.path.join(
                         wdir, f"{galaxy}_epsf_{band}_native_bkgsub.fits"
                     ),
-                    native_psf_bkgsub,
-                    header=hdr_nat,
-                    overwrite=True,
                 )
 
             except Exception as e:
