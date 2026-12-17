@@ -3,7 +3,6 @@
 # =============================================================================
 
 import os
-import warnings
 import glob
 import tarfile
 import shutil
@@ -16,25 +15,15 @@ from astropy.io import fits
 from astropy.table import Table, vstack
 from astropy.stats import SigmaClip
 from astropy.stats import sigma_clipped_stats
-from astropy.nddata import NDData, NDDataRef
-from astropy.convolution import convolve_fft
+from astropy.nddata import NDData
 from astropy.wcs import WCS
 from astropy.coordinates import SkyCoord
 from astropy import units as u
-
-from reproject import reproject_interp
 
 from photutils.background import Background2D, MedianBackground
 from photutils.detection import IRAFStarFinder
 from photutils.psf import extract_stars, EPSFBuilder, EPSFStars
 from photutils.background import MMMBackground, Background2D
-
-# from photutils.psf_matching import create_matching_kernel, CosineBellWindow
-from photutils.aperture import (
-    SkyCircularAperture,
-    CircularAperture,
-    aperture_photometry,
-)
 
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
@@ -267,80 +256,52 @@ def get_epsf_segment(epsf_data, threshold_fraction):
     return labeled_array == center_label
 
 
-def build_epsf_for_band(
-    image_data,
-    star_coords,
-    all_sources,
-    best_sources_table=None,
-    image_name="image",
-    wcs=None,
-    cutout_size=25,
-    maxiters=10,
-    oversampling=4,
-):
-    """
-    Extracts cutouts at specified coordinates (either pixel or skycoord),
-    performs background subtraction, iteratively builds an ePSF with some neighbor masking, saves final
-    masked cutouts and corresponding source table rows to disk.
-    """
-    global wdir
-    bkg_estimator = MMMBackground()
-    bkg = Background2D(
-        image_data,
-        (round(cutout_size / 3.0), round(cutout_size / 3.0)),
-        filter_size=(3, 3),
-        bkg_estimator=bkg_estimator,
-    )
-
-    bkg_sub_data = image_data - bkg.background
-
-    # Initialize NDData with WCS information so photutils can resolve 'skycoord' columns
-    nddata = NDData(data=image_data, wcs=wcs)
-
-    print(f"Extracting {len(star_coords)} potential PSF stars...")
-    stars = extract_stars(nddata, star_coords, size=cutout_size)
-
-    # Filter out heavily saturated stars
-    valid_stars_list = [s for s in stars if np.max(s.data) < 50000]
-    if not valid_stars_list:
-        raise ValueError(
-            "No valid stars found after filtering for saturation."
-        )
-
-    # Filter out any stars that have exactly 0.0 values anywhere in their cutout
-    valid_stars_list = [s for s in valid_stars_list if np.any(s.data > 0.0)]
-    if not valid_stars_list:
-        raise ValueError(
-            "No valid stars found after filtering for zero values."
-        )
-
-    # Re-initialize NDData with bkg_sub_data
-    nddata = NDData(data=bkg_sub_data, wcs=wcs)
-
-    print(f"Extracting {len(star_coords)} potential PSF stars...")
-    stars = extract_stars(nddata, star_coords, size=cutout_size)
-
-    # Pre-compute all_sources pixel coordinates for plotting
+def extract_pixel_coords(all_sources, wcs):
     if wcs is not None:
         neighbor_coords = wcs.world_to_pixel(
             SkyCoord(
                 ra=all_sources["PHANGS_RA"], dec=all_sources["PHANGS_DEC"]
             )
         )
-        all_sources_x_plot, all_sources_y_plot = (
+        all_sources_x, all_sources_y = (
             neighbor_coords[0],
             neighbor_coords[1],
         )
     else:
-        all_sources_x_plot, all_sources_y_plot = (
+        all_sources_x, all_sources_y = (
             all_sources["PHANGS_X"],
             all_sources["PHANGS_Y"],
         )
+    return all_sources_x, all_sources_y
 
+
+def visualize_stars_on_iteration(new_valid_stars_list, iteration):
+    n_show = min(16, len(new_valid_stars_list))
+    cols = 4
+    rows = (n_show + cols - 1) // cols
+    fig, axes = plt.subplots(rows, cols, figsize=(12, 3 * rows))
+    axes = axes.flatten()
+    for idx in range(n_show):
+        star = new_valid_stars_list[idx]
+        display_data = np.copy(star.data)
+        if star.mask is not None:
+            display_data[star.mask] = np.nan
+        axes[idx].imshow(display_data, origin="lower", cmap="viridis")
+        axes[idx].axis("off")
+    for ax in axes[n_show:]:
+        ax.axis("off")
+    plt.suptitle(f"Random Masked Cutouts - Iteration {iteration}")
+    plt.tight_layout()
+
+
+def visualize_valid_stars(
+    valid_stars_list, all_sources_x_plot, all_sources_y_plot, cutout_size
+):
     # --- MONTAGE VISUALIZATION OF ALL VALID STARS ---
     print(
         f"Displaying montage of {len(valid_stars_list)} valid stars prior to iteration 0..."
     )
+
     cols = 10
     rows = (len(valid_stars_list) + cols - 1) // cols
     fig, axes = plt.subplots(rows, cols, figsize=(15, 1.5 * rows))
@@ -389,7 +350,290 @@ def build_epsf_for_band(
         ax.axis("off")
     plt.suptitle("Initial Valid Cutouts (Before Masking)", y=1.02)
     plt.tight_layout()
+
+
+def display_epsf(epsf, iteration=None, threshold_fraction=None):
+    # Display initial ePSF
+    plt.figure(figsize=(4, 4))
+    plt.imshow(epsf.data, origin="lower", cmap="viridis")
+    plt.title("Initial ePSF")
+    if iteration and threshold_fraction:
+        plt.title(f"ePSF Iter {iteration} (Thresh: {threshold_fraction})")
+
+
+def do_iteration(
+    oversampling,
+    threshold_fraction,
+    iteration,
+    epsf,
+    epsf_builder,
+    valid_stars_list,
+    all_sources,
+    cutout_size,
+    bkg_sub_data,
+    wcs,
+):
+    print(
+        f"Iteration {iteration}: Masking neighbors with threshold {threshold_fraction}x peak..."
+    )
+
+    # Downsample the oversampled ePSF to native resolution for masking
+    start_idx = oversampling // 2
+    native_epsf_data = epsf.data[
+        start_idx::oversampling, start_idx::oversampling
+    ]
+
+    # Trim the outer three pixels from the current epsf before determining the epsf_segment_mask
+    trimmed_epsf_data = native_epsf_data.copy()
+    trim = 3
+    if (
+        trimmed_epsf_data.shape[0] > 2 * trim
+        and trimmed_epsf_data.shape[1] > 2 * trim
+    ):
+        trimmed_epsf_data[:trim, :] = 0.0
+        trimmed_epsf_data[-trim:, :] = 0.0
+        trimmed_epsf_data[:, :trim] = 0.0
+        trimmed_epsf_data[:, -trim:] = 0.0
+
+    # Get the central segment of the trimmed native ePSF
+    epsf_segment_mask = get_epsf_segment(trimmed_epsf_data, threshold_fraction)
+    epsf_segment_y, epsf_segment_x = np.where(epsf_segment_mask)
+
+    # Reference the mask coordinates to the peak pixel instead of strictly the center
+    py, px = np.unravel_index(
+        np.argmax(native_epsf_data), native_epsf_data.shape
+    )
+    dy_seg = epsf_segment_y - py
+    dx_seg = epsf_segment_x - px
+
+    new_valid_stars_list = []
+    source_indices = []
+
+    for s_idx, s in enumerate(valid_stars_list):
+        cutout_data = s.data.copy()
+        cutout_x, cutout_y = (
+            s.center[0],
+            s.center[1],
+        )  # center in original image
+
+        mask = np.zeros_like(cutout_data, dtype=bool)
+
+        # Mask neighbors using pixel coordinates computed from skycoords via WCS
+        all_sources_x, all_sources_y = extract_pixel_coords(all_sources, wcs)
+
+        for sx, sy in zip(all_sources_x, all_sources_y):
+            dist = np.hypot(sx - cutout_x, sy - cutout_y)
+
+            if 2 < dist < cutout_size:
+                # Neighbor found inside or near cutout.
+                # Shift the epsf segment mask to this neighbor's position relative to cutout center
+                dx, dy = int(round(sx - cutout_x)), int(round(sy - cutout_y))
+
+                center_y_cutout = cutout_data.shape[0] // 2
+                center_x_cutout = cutout_data.shape[1] // 2
+
+                neighbor_y = center_y_cutout + dy
+                neighbor_x = center_x_cutout + dx
+
+                mask_y = neighbor_y + dy_seg
+                mask_x = neighbor_x + dx_seg
+
+                valid_mask_idx = (
+                    (mask_y >= 0)
+                    & (mask_y < cutout_data.shape[0])
+                    & (mask_x >= 0)
+                    & (mask_x < cutout_data.shape[1])
+                )
+                mask[mask_y[valid_mask_idx], mask_x[valid_mask_idx]] = True
+
+        # Create an NDData object for extraction where ONLY the mask for this specific star is applied
+        y_min = max(0, int(round(cutout_y)) - cutout_size // 2)
+        x_min = max(0, int(round(cutout_x)) - cutout_size // 2)
+
+        global_mask = np.zeros_like(bkg_sub_data, dtype=bool)
+
+        # Map the local cutout mask back to the global mask coordinates
+        local_mask_y, local_mask_x = np.where(mask)
+        for my, mx in zip(local_mask_y, local_mask_x):
+            gy = y_min + my
+            gx = x_min + mx
+            if (
+                0 <= gy < bkg_sub_data.shape[0]
+                and 0 <= gx < bkg_sub_data.shape[1]
+            ):
+                global_mask[gy, gx] = True
+
+        temp_nddata = NDData(data=bkg_sub_data, mask=global_mask, wcs=wcs)
+        single_coord = Table()
+        single_coord["skycoord"] = (
+            [wcs.pixel_to_world(cutout_x, cutout_y)] if wcs is not None else []
+        )
+        if wcs is None:
+            single_coord["x"] = [cutout_x]
+            single_coord["y"] = [cutout_y]
+
+        new_star_container = extract_stars(
+            temp_nddata, single_coord, size=cutout_size
+        )
+
+        if new_star_container is not None and len(new_star_container) > 0:
+            star_obj = new_star_container[0]
+            star_mask = (
+                star_obj.mask
+                if star_obj.mask is not None
+                else np.zeros_like(star_obj.data, dtype=bool)
+            )
+
+            # Prevent QhullError
+            cy, cx = (
+                star_obj.data.shape[0] // 2,
+                star_obj.data.shape[1] // 2,
+            )
+            if (
+                not star_mask[cy, cx]
+                and np.sum(~star_mask) >= 0.3 * star_obj.data.size
+            ):
+                new_valid_stars_list.extend(star_obj)
+                source_indices.append(s_idx)
+
+    if not new_valid_stars_list:
+        print("All stars were completely masked out! Stopping iterations.")
+        return None
+
+    final_stars_list = new_valid_stars_list
+
+    # --- MONTAGE VISUALIZATION ---
+    visualize_stars_on_iteration(new_valid_stars_list, iteration)
+
+    # Re-run EPSF Builder with the new masked stars
+    try:
+        epsf, fitted_stars = epsf_builder(EPSFStars(new_valid_stars_list))
+    except Exception as e:
+        print(
+            f"EPSFBuilder failed on iteration {iteration} with error: {e}. Stopping."
+        )
+        return None
+
+    # Display epsf
+    display_epsf(
+        epsf, iteration=iteration, threshold_fraction=threshold_fraction
+    )
     # plt.show()
+    return epsf, fitted_stars, final_stars_list, source_indices
+
+
+def save_data(
+    final_stars_list, best_sources_table, source_indices, image_name, wdir
+):
+    base_name = os.path.splitext(os.path.basename(image_name))[0]
+
+    # Save cutouts to FITS HDUList
+    hdul = fits.HDUList()
+    primary_hdu = fits.PrimaryHDU()
+    primary_hdu.header["IMSRC"] = (
+        os.path.basename(image_name),
+        "Source Science Image",
+    )
+    hdul.append(primary_hdu)
+
+    for idx, star in enumerate(final_stars_list):
+        data_hdu = fits.ImageHDU(star.data, name=f"STAR_{idx}_DATA")
+        if star.mask is not None:
+            mask_hdu = fits.ImageHDU(
+                star.mask.astype(np.uint8), name=f"STAR_{idx}_MASK"
+            )
+        else:
+            mask_hdu = fits.ImageHDU(
+                np.zeros_like(star.data, dtype=np.uint8),
+                name=f"STAR_{idx}_MASK",
+            )
+        hdul.append(data_hdu)
+        hdul.append(mask_hdu)
+
+    fits_out_name = os.path.join(wdir, f"{base_name}_masked_cutouts.fits")
+    hdul.writeto(fits_out_name, overwrite=True)
+    print(f"Saved final masked cutouts to: {fits_out_name}")
+
+    # Save corresponding rows of the best_sources table
+    matched_table = best_sources_table[source_indices]
+    table_out_name = os.path.join(
+        wdir, f"{base_name}_best_sources_matched.fits"
+    )
+    matched_table.write(table_out_name, format="fits", overwrite=True)
+    print(f"Saved corresponding matched sources to: {table_out_name}")
+
+
+def filter_invalid_stars(stars):
+    # Filter out heavily saturated stars
+    valid_stars_list = [s for s in stars if np.max(s.data) < 50000]
+    if not valid_stars_list:
+        raise ValueError(
+            "No valid stars found after filtering for saturation."
+        )
+
+    # Filter out any stars that have exactly 0.0 values anywhere in their cutout
+    valid_stars_list = [s for s in valid_stars_list if np.any(s.data > 0.0)]
+    if not valid_stars_list:
+        raise ValueError(
+            "No valid stars found after filtering for zero values."
+        )
+
+    return valid_stars_list
+
+
+def subtract_background(image_data, cutout_size):
+    bkg_estimator = MMMBackground()
+    bkg = Background2D(
+        image_data,
+        (round(cutout_size / 3.0), round(cutout_size / 3.0)),
+        filter_size=(3, 3),
+        bkg_estimator=bkg_estimator,
+    )
+
+    bkg_sub_data = image_data - bkg.background
+    return bkg_sub_data
+
+
+def build_epsf_for_band(
+    image_data,
+    star_coords,
+    all_sources,
+    best_sources_table=None,
+    image_name="image",
+    wcs=None,
+    cutout_size=25,
+    maxiters=10,
+    oversampling=4,
+    wdir=os.getcwd(),
+    initial_threshold_fraction=0.25,
+    max_masking_iters=4,
+    convergence_threshold=0.0015,
+):
+    """
+    Extracts cutouts at specified coordinates (either pixel or skycoord),
+    performs background subtraction, iteratively builds an ePSF with some neighbor masking, saves final
+    masked cutouts and corresponding source table rows to disk.
+    """
+
+    print(f"Extracting {len(star_coords)} potential PSF stars...")
+
+    # Initialize NDData with WCS information so photutils can resolve 'skycoord' columns
+    nddata = NDData(data=image_data, wcs=wcs)
+    stars = extract_stars(nddata, star_coords, size=cutout_size)
+    valid_stars_list = filter_invalid_stars(stars)
+    valid_ids = {s.id_label for s in valid_stars_list}
+
+    # Re-initialize NDData with bkg_sub_data
+    bkg_sub_data = subtract_background(image_data, cutout_size)
+    nddata = NDData(data=bkg_sub_data, wcs=wcs)
+    stars = extract_stars(nddata, star_coords, size=cutout_size)
+    valid_stars_list = [s for s in stars if s.id_label in valid_ids]
+
+    # Plot all the valid stars
+    all_sources_x, all_sources_y = extract_pixel_coords(all_sources, wcs)
+    visualize_valid_stars(
+        valid_stars_list, all_sources_x, all_sources_y, cutout_size
+    )
 
     print("Iteration 0: Initial ePSF build...")
     sigclip = SigmaClip(sigma=2.5, maxiters=5)
@@ -404,256 +648,52 @@ def build_epsf_for_band(
     )
     epsf, fitted_stars = epsf_builder(EPSFStars(valid_stars_list))
 
-    # Display initial ePSF
-    plt.figure(figsize=(4, 4))
-    plt.imshow(epsf.data, origin="lower", cmap="viridis")
-    plt.title("Initial ePSF")
-    # plt.show()
+    # Display the initial ePSF
+    display_epsf(epsf)
 
-    threshold_fraction = 0.25
-    iteration = 1
-    max_masking_iters = 4
-
+    # pre-iteration setup
+    threshold_fraction = initial_threshold_fraction
     prev_epsf_data = epsf.data.copy()
-
     # Keep track of which input stars map to final built stars
-    final_stars_list = []
+    final_stars_list = valid_stars_list
 
-    while iteration <= max_masking_iters:
-        print(
-            f"Iteration {iteration}: Masking neighbors with threshold {threshold_fraction}x peak..."
+    for iteration in range(1, max_masking_iters + 1):
+        result = do_iteration(
+            oversampling=oversampling,
+            threshold_fraction=threshold_fraction,
+            iteration=iteration,
+            epsf=epsf,
+            valid_stars_list=valid_stars_list,
+            all_sources=all_sources,
+            cutout_size=cutout_size,
+            bkg_sub_data=bkg_sub_data,
+            wcs=wcs,
+            epsf_builder=epsf_builder,
         )
-
-        # Downsample the oversampled ePSF to native resolution for masking
-        start_idx = oversampling // 2
-        native_epsf_data = epsf.data[
-            start_idx::oversampling, start_idx::oversampling
-        ]
-
-        # Trim the outer three pixels from the current epsf before determining the epsf_segment_mask
-        trimmed_epsf_data = native_epsf_data.copy()
-        trim = 3
-        if (
-            trimmed_epsf_data.shape[0] > 2 * trim
-            and trimmed_epsf_data.shape[1] > 2 * trim
-        ):
-            trimmed_epsf_data[:trim, :] = 0.0
-            trimmed_epsf_data[-trim:, :] = 0.0
-            trimmed_epsf_data[:, :trim] = 0.0
-            trimmed_epsf_data[:, -trim:] = 0.0
-
-        # Get the central segment of the trimmed native ePSF
-        epsf_segment_mask = get_epsf_segment(
-            trimmed_epsf_data, threshold_fraction
-        )
-        epsf_segment_y, epsf_segment_x = np.where(epsf_segment_mask)
-
-        # Reference the mask coordinates to the peak pixel instead of strictly the center
-        py, px = np.unravel_index(
-            np.argmax(native_epsf_data), native_epsf_data.shape
-        )
-        dy_seg = epsf_segment_y - py
-        dx_seg = epsf_segment_x - px
-
-        new_valid_stars_list = []
-        source_indices = []
-
-        for s_idx, s in enumerate(valid_stars_list):
-            cutout_data = s.data.copy()
-            cutout_x, cutout_y = (
-                s.center[0],
-                s.center[1],
-            )  # center in original image
-
-            mask = np.zeros_like(cutout_data, dtype=bool)
-
-            # Mask neighbors using pixel coordinates computed from skycoords via WCS
-            if wcs is not None:
-                # Convert all catalog skycoords to pixels for current WCS
-                neighbor_coords = wcs.world_to_pixel(
-                    SkyCoord(
-                        ra=all_sources["PHANGS_RA"],
-                        dec=all_sources["PHANGS_DEC"],
-                    )
-                )
-                all_sources_x, all_sources_y = (
-                    neighbor_coords[0],
-                    neighbor_coords[1],
-                )
-            else:
-                all_sources_x, all_sources_y = (
-                    all_sources["PHANGS_X"],
-                    all_sources["PHANGS_Y"],
-                )
-
-            for sx, sy in zip(all_sources_x, all_sources_y):
-                dist = np.hypot(sx - cutout_x, sy - cutout_y)
-
-                if 2 < dist < cutout_size:
-                    # Neighbor found inside or near cutout.
-                    # Shift the epsf segment mask to this neighbor's position relative to cutout center
-                    dx, dy = int(round(sx - cutout_x)), int(
-                        round(sy - cutout_y)
-                    )
-
-                    center_y_cutout = cutout_data.shape[0] // 2
-                    center_x_cutout = cutout_data.shape[1] // 2
-
-                    neighbor_y = center_y_cutout + dy
-                    neighbor_x = center_x_cutout + dx
-
-                    mask_y = neighbor_y + dy_seg
-                    mask_x = neighbor_x + dx_seg
-
-                    valid_mask_idx = (
-                        (mask_y >= 0)
-                        & (mask_y < cutout_data.shape[0])
-                        & (mask_x >= 0)
-                        & (mask_x < cutout_data.shape[1])
-                    )
-                    mask[mask_y[valid_mask_idx], mask_x[valid_mask_idx]] = True
-
-            # Create an NDData object for extraction where ONLY the mask for this specific star is applied
-            y_min = max(0, int(round(cutout_y)) - cutout_size // 2)
-            x_min = max(0, int(round(cutout_x)) - cutout_size // 2)
-
-            global_mask = np.zeros_like(bkg_sub_data, dtype=bool)
-
-            # Map the local cutout mask back to the global mask coordinates
-            local_mask_y, local_mask_x = np.where(mask)
-            for my, mx in zip(local_mask_y, local_mask_x):
-                gy = y_min + my
-                gx = x_min + mx
-                if (
-                    0 <= gy < bkg_sub_data.shape[0]
-                    and 0 <= gx < bkg_sub_data.shape[1]
-                ):
-                    global_mask[gy, gx] = True
-
-            temp_nddata = NDData(data=bkg_sub_data, mask=global_mask, wcs=wcs)
-            single_coord = Table()
-            single_coord["skycoord"] = (
-                [wcs.pixel_to_world(cutout_x, cutout_y)]
-                if wcs is not None
-                else []
-            )
-            if wcs is None:
-                single_coord["x"] = [cutout_x]
-                single_coord["y"] = [cutout_y]
-
-            new_star_container = extract_stars(
-                temp_nddata, single_coord, size=cutout_size
-            )
-
-            if new_star_container is not None and len(new_star_container) > 0:
-                star_obj = new_star_container[0]
-                star_mask = (
-                    star_obj.mask
-                    if star_obj.mask is not None
-                    else np.zeros_like(star_obj.data, dtype=bool)
-                )
-
-                # Prevent QhullError
-                cy, cx = (
-                    star_obj.data.shape[0] // 2,
-                    star_obj.data.shape[1] // 2,
-                )
-                if (
-                    not star_mask[cy, cx]
-                    and np.sum(~star_mask) >= 0.3 * star_obj.data.size
-                ):
-                    new_valid_stars_list.extend(star_obj)
-                    source_indices.append(s_idx)
-
-        if not new_valid_stars_list:
-            print("All stars were completely masked out! Stopping iterations.")
+        if result is None:
             break
 
-        final_stars_list = new_valid_stars_list
-
-        # --- MONTAGE VISUALIZATION ---
-        n_show = min(16, len(new_valid_stars_list))
-        cols = 4
-        rows = (n_show + cols - 1) // cols
-        fig, axes = plt.subplots(rows, cols, figsize=(12, 3 * rows))
-        axes = axes.flatten()
-        for idx in range(n_show):
-            star = new_valid_stars_list[idx]
-            display_data = np.copy(star.data)
-            if star.mask is not None:
-                display_data[star.mask] = np.nan
-            axes[idx].imshow(display_data, origin="lower", cmap="viridis")
-            axes[idx].axis("off")
-        for ax in axes[n_show:]:
-            ax.axis("off")
-        plt.suptitle(f"Random Masked Cutouts - Iteration {iteration}")
-        plt.tight_layout()
-        # plt.show()
-
-        # Re-run EPSF Builder with the new masked stars
-        try:
-            epsf, fitted_stars = epsf_builder(EPSFStars(new_valid_stars_list))
-        except Exception as e:
-            print(
-                f"EPSFBuilder failed on iteration {iteration} with error: {e}. Stopping."
-            )
-            break
-
-        # Display
-        plt.figure(figsize=(4, 4))
-        plt.imshow(epsf.data, origin="lower", cmap="viridis")
-        plt.title(f"ePSF Iter {iteration} (Thresh: {threshold_fraction})")
-        # plt.show()
+        epsf, fitted_stars, final_stars_list, source_indices = result
 
         # Check convergence
         peak = np.max(epsf.data)
         max_diff = np.max(np.abs(epsf.data - prev_epsf_data))
-        if max_diff < 0.0015 * peak:
+        if max_diff < convergence_threshold * peak:
             print("Convergence reached: max change < 0.0015 of peak.")
             break
 
         prev_epsf_data = epsf.data.copy()
         threshold_fraction /= 2.0
-        iteration += 1
 
     # --- SAVE FINAL MASKED CUTOUTS AND BEST_SOURCES ROWS TO DISK ---
     if final_stars_list and best_sources_table is not None:
-        base_name = os.path.splitext(os.path.basename(image_name))[0]
-
-        # Save cutouts to FITS HDUList
-        hdul = fits.HDUList()
-        primary_hdu = fits.PrimaryHDU()
-        primary_hdu.header["IMSRC"] = (
-            os.path.basename(image_name),
-            "Source Science Image",
+        save_data(
+            final_stars_list,
+            best_sources_table,
+            source_indices,
+            image_name,
+            wdir,
         )
-        hdul.append(primary_hdu)
-
-        for idx, star in enumerate(final_stars_list):
-            data_hdu = fits.ImageHDU(star.data, name=f"STAR_{idx}_DATA")
-            if star.mask is not None:
-                mask_hdu = fits.ImageHDU(
-                    star.mask.astype(np.uint8), name=f"STAR_{idx}_MASK"
-                )
-            else:
-                mask_hdu = fits.ImageHDU(
-                    np.zeros_like(star.data, dtype=np.uint8),
-                    name=f"STAR_{idx}_MASK",
-                )
-            hdul.append(data_hdu)
-            hdul.append(mask_hdu)
-
-        fits_out_name = os.path.join(wdir, f"{base_name}_masked_cutouts.fits")
-        hdul.writeto(fits_out_name, overwrite=True)
-        print(f"Saved final masked cutouts to: {fits_out_name}")
-
-        # Save corresponding rows of the best_sources table
-        matched_table = best_sources_table[source_indices]
-        table_out_name = os.path.join(
-            wdir, f"{base_name}_best_sources_matched.fits"
-        )
-        matched_table.write(table_out_name, format="fits", overwrite=True)
-        print(f"Saved corresponding matched sources to: {table_out_name}")
 
     return epsf, fitted_stars
 
@@ -734,8 +774,8 @@ if __name__ == "__main__":
 
         band_patterns = {
             "F200W": os.path.join(wdir, f"*{galaxy}*[Ff]200[Ww]*.fits"),
-            "F300M": os.path.join(wdir, f"*{galaxy}*[Ff]300[Mm]*.fits"),
-            "F335M": os.path.join(wdir, f"*{galaxy}*[Ff]335[Mm]*.fits"),
+            # "F300M": os.path.join(wdir, f"*{galaxy}*[Ff]300[Mm]*.fits"),
+            # "F335M": os.path.join(wdir, f"*{galaxy}*[Ff]335[Mm]*.fits"),
         }
 
         # Remove any existing epsf output files
@@ -888,6 +928,7 @@ if __name__ == "__main__":
                     wcs=w,
                     cutout_size=cutout_size,
                     oversampling=oversampling_factor,
+                    wdir=wdir,
                 )
 
                 # Construct fake WCS and header for oversampled image
@@ -1000,70 +1041,73 @@ if __name__ == "__main__":
             except Exception as e:
                 print(f"Error processing {band} for {galaxy}: {e}")
 
-
-# Find all oversampled epsf files
-epsf_files = sorted(
-    glob.glob(os.path.join(wdir, "*_epsf_*_oversampled*.fits"))
-)
-
-if not epsf_files:
-    print("No oversampled ePSF files found.")
-
-for f in epsf_files:
-    basename = os.path.basename(f)
-
-    # Load the 2D array from the built ePSF model file
-    epsf_data = fits.getdata(f)
-
-    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
-
-    # Left Panel: Linear Min-Max Scaling
-    vmin_lin = np.nanmin(epsf_data)
-    vmax_lin = np.nanmax(epsf_data)
-    im1 = axes[0].imshow(
-        epsf_data, origin="lower", cmap="viridis", vmin=vmin_lin, vmax=vmax_lin
+    # Find all oversampled epsf files
+    epsf_files = sorted(
+        glob.glob(os.path.join(wdir, "*_epsf_*_oversampled*.fits"))
     )
-    axes[0].set_title(f"{basename}\nLinear Min-Max Scaling")
-    fig.colorbar(im1, ax=axes[0], fraction=0.046, pad=0.04)
 
-    # Right Panel: Log Scaling
-    # We must ensure the minimum value is strictly positive for LogNorm.
-    vmax_log = vmax_lin
-    vmin_log = max(vmax_log * 1e-4, 1e-8)  # Limit dynamic range safely above 0
+    if not epsf_files:
+        print("No oversampled ePSF files found.")
 
-    im2 = axes[1].imshow(
-        epsf_data,
-        origin="lower",
-        cmap="viridis",
-        norm=LogNorm(vmin=vmin_log, vmax=vmax_log),
-    )
-    axes[1].set_title(f"{basename}\nLog Scaling")
-    fig.colorbar(im2, ax=axes[1], fraction=0.046, pad=0.04)
+    for f in epsf_files:
+        basename = os.path.basename(f)
 
-    plt.tight_layout()
-    # plt.show()
+        # Load the 2D array from the built ePSF model file
+        epsf_data = fits.getdata(f)
 
+        fig, axes = plt.subplots(1, 2, figsize=(12, 5))
 
-# Identify all ePSF fits files
-epsf_files = glob.glob(os.path.join(wdir, "*_epsf*.fits"))
+        # Left Panel: Linear Min-Max Scaling
+        vmin_lin = np.nanmin(epsf_data)
+        vmax_lin = np.nanmax(epsf_data)
+        im1 = axes[0].imshow(
+            epsf_data,
+            origin="lower",
+            cmap="viridis",
+            vmin=vmin_lin,
+            vmax=vmax_lin,
+        )
+        axes[0].set_title(f"{basename}\nLinear Min-Max Scaling")
+        fig.colorbar(im1, ax=axes[0], fraction=0.046, pad=0.04)
 
+        # Right Panel: Log Scaling
+        # We must ensure the minimum value is strictly positive for LogNorm.
+        vmax_log = vmax_lin
+        vmin_log = max(
+            vmax_log * 1e-4, 1e-8
+        )  # Limit dynamic range safely above 0
 
-if not epsf_files:
-    print("No *epsf*.fits files found to tar.")
-else:
-    print(f"Found {len(epsf_files)} ePSF files. Creating tarball...")
+        im2 = axes[1].imshow(
+            epsf_data,
+            origin="lower",
+            cmap="viridis",
+            norm=LogNorm(vmin=vmin_log, vmax=vmax_log),
+        )
+        axes[1].set_title(f"{basename}\nLog Scaling")
+        fig.colorbar(im2, ax=axes[1], fraction=0.046, pad=0.04)
 
-    # 1. Create the tarfile in /content/
-    with tarfile.open(local_tar_path, "w:gz") as tar:
-        for f in epsf_files:
-            tar.add(f)
-    print(f"Successfully created local tarfile: {local_tar_path}")
+        plt.tight_layout()
+        # plt.show()
 
-    # 2. Copy to the Drive destination
-    os.makedirs(drive_dir, exist_ok=True)
-    drive_tar_path = os.path.join(drive_dir, tar_filename)
+    # Identify all ePSF fits files
+    epsf_files = glob.glob(os.path.join(wdir, "*_epsf*.fits"))
 
-    print(f"Copying to Drive: {drive_tar_path}")
-    shutil.copy2(local_tar_path, drive_tar_path)
-    print("Done!")
-plt.show()
+    if not epsf_files:
+        print("No *epsf*.fits files found to tar.")
+    else:
+        print(f"Found {len(epsf_files)} ePSF files. Creating tarball...")
+
+        # 1. Create the tarfile in /content/
+        with tarfile.open(local_tar_path, "w:gz") as tar:
+            for f in epsf_files:
+                tar.add(f)
+        print(f"Successfully created local tarfile: {local_tar_path}")
+
+        # 2. Copy to the Drive destination
+        os.makedirs(drive_dir, exist_ok=True)
+        drive_tar_path = os.path.join(drive_dir, tar_filename)
+
+        print(f"Copying to Drive: {drive_tar_path}")
+        shutil.copy2(local_tar_path, drive_tar_path)
+        print("Done!")
+    plt.show()
