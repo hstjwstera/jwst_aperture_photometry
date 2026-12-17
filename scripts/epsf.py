@@ -429,7 +429,9 @@ def mask_neighbors(
     return mask
 
 
-def update_star_mask(mask, cutout_x, cutout_y, cutout_size, bkg_sub_data, wcs):
+def update_star_mask_old(
+    mask, cutout_x, cutout_y, cutout_size, bkg_sub_data, wcs
+):
     # Create an NDData object for extraction where ONLY the mask for this specific star is applied
     y_min = max(0, int(round(cutout_y)) - cutout_size // 2)
     x_min = max(0, int(round(cutout_x)) - cutout_size // 2)
@@ -456,7 +458,7 @@ def update_star_mask(mask, cutout_x, cutout_y, cutout_size, bkg_sub_data, wcs):
     return new_star_container
 
 
-def update_star_mask_v2(s, mask):
+def update_star_mask(s, mask):
     weights = np.ones_like(s.data) if s.weights is None else s.weights.copy()
     weights[mask] = 0.0
     new_star = deepcopy(s)
@@ -464,6 +466,36 @@ def update_star_mask_v2(s, mask):
     new_star.mask = weights <= 0.0
     new_star.flux = new_star.estimate_flux()
     return new_star
+
+
+def validate_star(star_obj):
+    if np.sum(star_obj.weights) > 0:
+        star_mask = (
+            star_obj.mask
+            if star_obj.mask is not None
+            else np.zeros_like(star_obj.data, dtype=bool)
+        )
+        # Prevent QhullError
+        cy, cx = (
+            star_obj.data.shape[0] // 2,
+            star_obj.data.shape[1] // 2,
+        )
+        if (
+            not star_mask[cy, cx]
+            and np.sum(~star_mask) >= 0.3 * star_obj.data.size
+        ):
+            return True
+    return False
+
+
+def define_peak_centered_grid(epsf_segment_mask, native_epsf_data):
+    epsf_segment_y, epsf_segment_x = np.where(epsf_segment_mask)
+    py, px = np.unravel_index(
+        np.argmax(native_epsf_data), native_epsf_data.shape
+    )
+    dy_seg = epsf_segment_y - py
+    dx_seg = epsf_segment_x - px
+    return dy_seg, dx_seg
 
 
 def do_iteration(
@@ -484,26 +516,19 @@ def do_iteration(
 
     # Downsample the oversampled ePSF to native resolution for masking
     native_epsf_data = downsample_epsf(epsf, oversampling)
-
     # Trim the outer three pixels from the current epsf before determining the epsf_segment_mask
     trimmed_epsf_data = trim_epsf(native_epsf_data, trim=3)
-
     # Get the central segment of the trimmed native ePSF
     epsf_segment_mask = get_epsf_segment(trimmed_epsf_data, threshold_fraction)
-
     # Reference the mask coordinates to the peak pixel instead of strictly the center
-    epsf_segment_y, epsf_segment_x = np.where(epsf_segment_mask)
-    py, px = np.unravel_index(
-        np.argmax(native_epsf_data), native_epsf_data.shape
+    dy_seg, dx_seg = define_peak_centered_grid(
+        epsf_segment_mask, native_epsf_data
     )
-    dy_seg = epsf_segment_y - py
-    dx_seg = epsf_segment_x - px
 
     new_valid_stars_list = []
     source_indices = []
-
     for s_idx, s in enumerate(valid_stars_list):
-        mask = mask_neighbors(
+        updated_mask = mask_neighbors(
             s,
             all_sources,
             wcs,
@@ -511,39 +536,17 @@ def do_iteration(
             dy_seg,
             dx_seg,
         )
-        # new_star_container = update_star_mask(
-        #     mask, cutout_x, cutout_y, cutout_size, bkg_sub_data, wcs
-        # )
-        new_star_container = update_star_mask_v2(s, mask)
-
-        if np.sum(new_star_container.weights) > 0:
-            star_obj = new_star_container
-            star_mask = (
-                star_obj.mask
-                if star_obj.mask is not None
-                else np.zeros_like(star_obj.data, dtype=bool)
-            )
-
-            # Prevent QhullError
-            cy, cx = (
-                star_obj.data.shape[0] // 2,
-                star_obj.data.shape[1] // 2,
-            )
-            if (
-                not star_mask[cy, cx]
-                and np.sum(~star_mask) >= 0.3 * star_obj.data.size
-            ):
-                new_valid_stars_list.append(star_obj)
-                source_indices.append(s_idx)
+        star_obj = update_star_mask(s, updated_mask)
+        valid = validate_star(star_obj)
+        if valid:
+            new_valid_stars_list.append(star_obj)
+            source_indices.append(s_idx)
 
     if not new_valid_stars_list:
         print("All stars were completely masked out! Stopping iterations.")
         return None
 
     final_stars_list = new_valid_stars_list
-
-    # --- MONTAGE VISUALIZATION ---
-    visualize_stars_on_iteration(new_valid_stars_list, iteration)
 
     # Re-run EPSF Builder with the new masked stars
     try:
@@ -554,6 +557,8 @@ def do_iteration(
         )
         return None
 
+    # --- MONTAGE VISUALIZATION ---
+    visualize_stars_on_iteration(new_valid_stars_list, iteration)
     # Display epsf
     display_epsf(
         epsf, iteration=iteration, threshold_fraction=threshold_fraction
