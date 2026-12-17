@@ -242,23 +242,56 @@ def detect_and_classify_sources(
 
 class CustomEPSFBuilder:
     def __init__(
-        self, star_coords, all_clean_sources, best_sources, img, err_data, w
+        self,
+        filepath,
+        star_coords,
+        all_clean_sources,
+        best_sources,
+        img,
+        err_data,
+        w,
+        cutout_size=25,
+        native_pixel_scale=0.063,
+        oversampling_factor=4,
+        band=None,
+        galaxy=None,
+        wdir=os.getcwd(),
     ):
+        self.filepath = filepath
         self.star_coords = star_coords
         self.all_clean_sources = all_clean_sources
         self.best_sources = best_sources
         self.img = img
         self.err_data = err_data
-        self.w = w
+        self.wcs = w
+        self.cutout_size = cutout_size
+        self.native_pixel_scale = native_pixel_scale
+        self.oversampling_factor = oversampling_factor
+        self.native_psf_bkgsub = None
+        self.epsf = None
+        self.galaxy = None
+        self.band = band
+        self.galaxy = galaxy
+        self.wdir = wdir
 
-    def from_file(self, filepath):
+    @classmethod
+    def from_file(
+        cls,
+        filepath,
+        cutout_size=25,
+        native_pixel_scale=0.063,
+        band=None,
+        galaxy=None,
+        wdir=os.getcwd(),
+        oversampling_factor=4,
+    ):
         result = load_data(filepath)
         if result is None:
             print(f"Could not find 2D image data in {filepath}. Skipping.")
             return None
-        img, err_data, w = result
+        img, err_data, wcs = result
 
-        result = prepare_stars_for_extraction(img, err_data, w, band)
+        result = prepare_stars_for_extraction(img, err_data, wcs, band)
         if result is None:
             print(
                 f"No suitable point sources found for stacking in {band}. Skipping."
@@ -270,11 +303,181 @@ class CustomEPSFBuilder:
             )
         star_coords, all_clean_sources, best_sources, _ = result
         return cls(
-            star_coords, all_clean_sources, best_sources, img, err_data, w
+            filepath,
+            star_coords,
+            all_clean_sources,
+            best_sources,
+            img,
+            err_data,
+            wcs,
+            cutout_size=cutout_size,
+            native_pixel_scale=native_pixel_scale,
+            band=band,
+            galaxy=galaxy,
+            wdir=wdir,
+            oversampling_factor=oversampling_factor,
+        )
+
+    def _build_epsf(
+        self,
+        image_data,
+        star_coords,
+        all_sources,
+        best_sources_table=None,
+        image_name="image",
+        wcs=None,
+        cutout_size=25,
+        maxiters=10,
+        oversampling=4,
+        wdir=os.getcwd(),
+        initial_threshold_fraction=0.25,
+        max_masking_iters=4,
+        convergence_threshold=0.0015,
+    ):
+        """
+        Extracts cutouts at specified coordinates (either pixel or skycoord),
+        performs background subtraction, iteratively builds an ePSF with some neighbor masking, saves final
+        masked cutouts and corresponding source table rows to disk.
+        """
+
+        print(f"Extracting {len(star_coords)} potential PSF stars...")
+
+        # Initialize NDData with WCS information so photutils can resolve 'skycoord' columns
+        nddata = NDData(data=image_data, wcs=wcs)
+        stars = extract_stars(nddata, star_coords, size=cutout_size)
+        valid_stars_list = filter_invalid_stars(stars)
+        valid_ids = {s.id_label for s in valid_stars_list}
+
+        # Re-initialize NDData with bkg_sub_data
+        bkg_sub_data = subtract_background(image_data, cutout_size)
+        nddata = NDData(data=bkg_sub_data, wcs=wcs)
+        stars = extract_stars(nddata, star_coords, size=cutout_size)
+        valid_stars_list = [s for s in stars if s.id_label in valid_ids]
+
+        # Plot all the valid stars
+        all_sources_x, all_sources_y = extract_pixel_coords(all_sources, wcs)
+        visualize_valid_stars(
+            valid_stars_list, all_sources_x, all_sources_y, cutout_size
+        )
+
+        print("Iteration 0: Initial ePSF build...")
+        sigclip = SigmaClip(sigma=2.5, maxiters=5)
+        epsf_builder = EPSFBuilder(
+            oversampling=oversampling,
+            maxiters=maxiters,
+            sigma_clip=sigclip,
+            progress_bar=False,
+            smoothing_kernel="quadratic",
+            recentering_boxsize=(3, 3),
+            recentering_maxiters=1,
+        )
+        epsf, fitted_stars = epsf_builder(EPSFStars(valid_stars_list))
+
+        # Display the initial ePSF
+        display_epsf(epsf)
+
+        # pre-iteration setup
+        threshold_fraction = initial_threshold_fraction
+        prev_epsf_data = epsf.data.copy()
+        # Keep track of which input stars map to final built stars
+        final_stars_list = valid_stars_list
+
+        for iteration in range(1, max_masking_iters + 1):
+            result = do_iteration(
+                oversampling=oversampling,
+                threshold_fraction=threshold_fraction,
+                iteration=iteration,
+                epsf=epsf,
+                valid_stars_list=valid_stars_list,
+                all_sources=all_sources,
+                cutout_size=cutout_size,
+                bkg_sub_data=bkg_sub_data,
+                wcs=wcs,
+                epsf_builder=epsf_builder,
+            )
+            if result is None:
+                break
+
+            epsf, fitted_stars, final_stars_list, source_indices = result
+
+            # Check convergence
+            peak = np.max(epsf.data)
+            max_diff = np.max(np.abs(epsf.data - prev_epsf_data))
+            if max_diff < convergence_threshold * peak:
+                print("Convergence reached: max change < 0.0015 of peak.")
+                break
+
+            prev_epsf_data = epsf.data.copy()
+            threshold_fraction /= 2.0
+
+        # --- SAVE FINAL MASKED CUTOUTS AND BEST_SOURCES ROWS TO DISK ---
+        if final_stars_list and best_sources_table is not None:
+            save_data(
+                final_stars_list,
+                best_sources_table,
+                source_indices,
+                image_name,
+                wdir,
+            )
+
+        return epsf, fitted_stars
+
+    def build_epsf(self):
+        self.epsf, _ = self._build_epsf(
+            self.img,
+            self.star_coords,
+            self.all_clean_sources,
+            best_sources_table=self.best_sources,
+            image_name=self.filepath,
+            wcs=self.wcs,
+            cutout_size=self.cutout_size,
+            oversampling=self.oversampling_factor,
+            wdir=self.wdir,
+        )
+        print(f"Computing background-subtracted native PSF for {band}...")
+        self.native_psf_bkgsub = subtract_bkg_from_epsf(
+            self.epsf, self.native_pixel_scale, self.oversampling_factor
+        )
+
+    def save_results(self):
+        print(f"Saving {self.band} oversampled ePSF...")
+        save_epsf_data(
+            self.epsf,
+            self.native_pixel_scale,
+            self.oversampling_factor,
+            filename=os.path.join(
+                self.wdir,
+                f"{self.galaxy}_epsf_{self.band}_oversampled{self.oversampling_factor}.fits",
+            ),
+        )
+
+        print(f"Saving {self.band} ePSF downsampled to native resolution...")
+
+        save_epsf_data(
+            self.epsf,
+            self.native_pixel_scale,
+            oversampling_factor=self.oversampling_factor,
+            normalize=True,
+            downsample=True,
+            filename=os.path.join(
+                self.wdir, f"{self.galaxy}_epsf_{self.band}_native.fits"
+            ),
+        )
+
+        print(
+            f"Saving {self.band} bkg-sub ePSF downsampled to native resolution..."
+        )
+        save_epsf_data(
+            self.native_psf_bkgsub,
+            self.native_pixel_scale,
+            oversampling_factor=1,  # Already downsampled
+            filename=os.path.join(
+                self.wdir, f"{self.galaxy}_epsf_{self.band}_native_bkgsub.fits"
+            ),
         )
 
 
-class CustomEPSFBuilderQA:
+class CustomEPSFBuilderQA(CustomEPSFBuilder):
     def __init__(self):
         pass
 
@@ -659,110 +862,6 @@ def save_data(
     print(f"Saved corresponding matched sources to: {table_out_name}")
 
 
-def build_epsf_for_band(
-    image_data,
-    star_coords,
-    all_sources,
-    best_sources_table=None,
-    image_name="image",
-    wcs=None,
-    cutout_size=25,
-    maxiters=10,
-    oversampling=4,
-    wdir=os.getcwd(),
-    initial_threshold_fraction=0.25,
-    max_masking_iters=4,
-    convergence_threshold=0.0015,
-):
-    """
-    Extracts cutouts at specified coordinates (either pixel or skycoord),
-    performs background subtraction, iteratively builds an ePSF with some neighbor masking, saves final
-    masked cutouts and corresponding source table rows to disk.
-    """
-
-    print(f"Extracting {len(star_coords)} potential PSF stars...")
-
-    # Initialize NDData with WCS information so photutils can resolve 'skycoord' columns
-    nddata = NDData(data=image_data, wcs=wcs)
-    stars = extract_stars(nddata, star_coords, size=cutout_size)
-    valid_stars_list = filter_invalid_stars(stars)
-    valid_ids = {s.id_label for s in valid_stars_list}
-
-    # Re-initialize NDData with bkg_sub_data
-    bkg_sub_data = subtract_background(image_data, cutout_size)
-    nddata = NDData(data=bkg_sub_data, wcs=wcs)
-    stars = extract_stars(nddata, star_coords, size=cutout_size)
-    valid_stars_list = [s for s in stars if s.id_label in valid_ids]
-
-    # Plot all the valid stars
-    all_sources_x, all_sources_y = extract_pixel_coords(all_sources, wcs)
-    visualize_valid_stars(
-        valid_stars_list, all_sources_x, all_sources_y, cutout_size
-    )
-
-    print("Iteration 0: Initial ePSF build...")
-    sigclip = SigmaClip(sigma=2.5, maxiters=5)
-    epsf_builder = EPSFBuilder(
-        oversampling=oversampling,
-        maxiters=maxiters,
-        sigma_clip=sigclip,
-        progress_bar=False,
-        smoothing_kernel="quadratic",
-        recentering_boxsize=(3, 3),
-        recentering_maxiters=1,
-    )
-    epsf, fitted_stars = epsf_builder(EPSFStars(valid_stars_list))
-
-    # Display the initial ePSF
-    display_epsf(epsf)
-
-    # pre-iteration setup
-    threshold_fraction = initial_threshold_fraction
-    prev_epsf_data = epsf.data.copy()
-    # Keep track of which input stars map to final built stars
-    final_stars_list = valid_stars_list
-
-    for iteration in range(1, max_masking_iters + 1):
-        result = do_iteration(
-            oversampling=oversampling,
-            threshold_fraction=threshold_fraction,
-            iteration=iteration,
-            epsf=epsf,
-            valid_stars_list=valid_stars_list,
-            all_sources=all_sources,
-            cutout_size=cutout_size,
-            bkg_sub_data=bkg_sub_data,
-            wcs=wcs,
-            epsf_builder=epsf_builder,
-        )
-        if result is None:
-            break
-
-        epsf, fitted_stars, final_stars_list, source_indices = result
-
-        # Check convergence
-        peak = np.max(epsf.data)
-        max_diff = np.max(np.abs(epsf.data - prev_epsf_data))
-        if max_diff < convergence_threshold * peak:
-            print("Convergence reached: max change < 0.0015 of peak.")
-            break
-
-        prev_epsf_data = epsf.data.copy()
-        threshold_fraction /= 2.0
-
-    # --- SAVE FINAL MASKED CUTOUTS AND BEST_SOURCES ROWS TO DISK ---
-    if final_stars_list and best_sources_table is not None:
-        save_data(
-            final_stars_list,
-            best_sources_table,
-            source_indices,
-            image_name,
-            wdir,
-        )
-
-    return epsf, fitted_stars
-
-
 def load_data(filepath):
     with fits.open(filepath) as hdul:
         # Locate science image and header (scans for 'SCI' or first non-empty 2D data)
@@ -1053,89 +1152,30 @@ if __name__ == "__main__":
             print(f"\nProcessing {band} with point-source detection...")
 
             try:
-                builder = CustomEPSFBuilder.from_file(filepath)
-                if builder is None:
-                    continue
-
-                # TODO: to be a part of configuration
-                img, err_data, w = (
-                    builder.img,
-                    builder.err_data,
-                    builder.wcs,
-                )
-                star_coords, all_clean_sources, best_sources = (
-                    builder.star_coords,
-                    builder.all_clean_sources,
-                    builder.best_sources,
-                )
-
-                # TODO: should be a part of configuration
                 cutout_size = 31 if band in nircam_sw_filters else 19
                 native_pixel_scale = (
                     0.031 if band in nircam_sw_filters else 0.063
                 )
-
-                # Build ePSF using clean detected point sources
-                epsf, _ = build_epsf_for_band(
-                    img,
-                    star_coords,
-                    all_clean_sources,
-                    best_sources_table=best_sources,
-                    image_name=filepath,
-                    wcs=w,
+                builder = CustomEPSFBuilder.from_file(
+                    filepath,
                     cutout_size=cutout_size,
-                    oversampling=oversampling_factor,
+                    native_pixel_scale=native_pixel_scale,
+                    oversampling_factor=oversampling_factor,
+                    band=band,
+                    galaxy=galaxy,
                     wdir=wdir,
                 )
+                if builder is None:
+                    continue
+                builder.build_epsf()
+                builder.save_results()
+
+                # Build ePSF using clean detected point sources
+
                 # --- Create background-subtracted native PSF ---
                 # --- consistent with Deger+22 assumption of all cluster flux at r<= 20 WFC3 pix ---
-                print(
-                    f"Computing background-subtracted native PSF for {band}..."
-                )
-                native_psf_bkgsub = subtract_bkg_from_epsf(
-                    epsf, native_pixel_scale, oversampling_factor
-                )
 
                 # Construct fake WCS and header for oversampled image
-                print(f"Saving {band} oversampled ePSF...")
-                save_epsf_data(
-                    epsf,
-                    native_pixel_scale,
-                    oversampling_factor,
-                    filename=os.path.join(
-                        wdir,
-                        f"{galaxy}_epsf_{band}_oversampled{oversampling_factor}.fits",
-                    ),
-                )
-
-                print(
-                    f"Saving {band} ePSF downsampled to native resolution..."
-                )
-
-                save_epsf_data(
-                    epsf,
-                    native_pixel_scale,
-                    oversampling_factor=oversampling_factor,
-                    normalize=True,
-                    downsample=True,
-                    filename=os.path.join(
-                        wdir, f"{galaxy}_epsf_{band}_native.fits"
-                    ),
-                )
-
-                print(
-                    f"Saving {band} bkg-sub ePSF downsampled to native resolution..."
-                )
-                save_epsf_data(
-                    native_psf_bkgsub,
-                    native_pixel_scale,
-                    oversampling_factor=1,  # Already downsampled
-                    filename=os.path.join(
-                        wdir, f"{galaxy}_epsf_{band}_native_bkgsub.fits"
-                    ),
-                )
-                # builder.build_epsf()
-                # builder.save_results(wdir, galaxy, band)
 
             except Exception as e:
                 print(f"Error processing {band} for {galaxy}: {e}")
