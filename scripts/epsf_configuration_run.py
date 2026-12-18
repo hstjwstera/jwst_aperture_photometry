@@ -1,5 +1,6 @@
 import os
-from scripts.epsf import CustomEPSFBuilder, CustomEPSFBuilderQA
+from scripts.epsf import CustomEPSFBuilder
+from scripts.epsf_qa import run_qa
 from scripts.epsf_config import wdir, drive_dir
 
 from astropy.io import fits
@@ -133,7 +134,7 @@ def process_band(band, pattern, galaxy, wdir, oversampling_factor=2):
 
     print(f"\nProcessing {band} with point-source detection...")
     try:
-        builder = CustomEPSFBuilderQA.from_file(
+        builder = CustomEPSFBuilder.from_file(
             filepath,
             cutout_size=cutout_size,
             native_pixel_scale=native_pixel_scale,
@@ -141,11 +142,13 @@ def process_band(band, pattern, galaxy, wdir, oversampling_factor=2):
             band=band,
             galaxy=galaxy,
             wdir=wdir,
+            keep_history=True,
         )
         if builder is None:
             return 0
         builder.build_epsf()
         builder.save_results()
+        run_qa(builder, wdir)
     except Exception as e:
         print(f"Error processing {band} for {galaxy}: {e}")
     return 1
