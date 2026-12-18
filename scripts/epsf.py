@@ -3,14 +3,11 @@
 # =============================================================================
 
 import os
-import glob
-import tarfile
-import shutil
 from copy import deepcopy
 
 import numpy as np
 from scipy.spatial import cKDTree
-from scipy.ndimage import median_filter, label
+from scipy.ndimage import label
 
 from astropy.io import fits
 from astropy.table import Table, vstack
@@ -27,13 +24,8 @@ from photutils.psf import (
     extract_stars,
     EPSFBuilder,
     EPSFStars,
-    EPSFStar,
 )
 from photutils.background import MMMBackground, Background2D
-
-import matplotlib.pyplot as plt
-from matplotlib.colors import LogNorm
-
 
 """
 ===============================================================================
@@ -504,12 +496,12 @@ def prepare_stars_for_extraction(img, err_data, w, band):
 """
 ===============================================================================
 ===============================================================================
-                             cutout preprocessing
+                             star cutout preprocessing
 ===============================================================================
 ===============================================================================
 """
 
-# region Cutout preprocessing
+# region Star cutout preprocessing
 
 
 def subtract_background(image_data, cutout_size):
@@ -553,7 +545,7 @@ def filter_invalid_stars(stars):
 ===============================================================================
 """
 
-# region neighbor masking
+# region Neighbor masking
 
 
 def get_epsf_segment(epsf_data, threshold_fraction):
