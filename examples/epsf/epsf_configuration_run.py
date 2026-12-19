@@ -7,8 +7,8 @@ import glob
 
 import matplotlib.pyplot as plt
 
-from scripts.epsf import CustomEPSFBuilder
-from scripts.epsf_qa import run_qa, plot_espf_model
+from src.epsf.epsf import CustomEPSFBuilder
+from src.epsf.epsf_qa import run_qa, plot_espf_model
 
 
 # TODO dangerous behavior: this will delete ePSF from a previous run
@@ -198,7 +198,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--config",
         type=str,
-        default="scripts/epsf.toml",
+        default="examples/epsf/epsf.toml",
         help="Path to the configuration TOML file.",
     )
     args = parser.parse_args()
