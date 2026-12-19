@@ -1,5 +1,10 @@
-import matplotlib.pyplot as plt
+import os
+
 import numpy as np
+from astropy.io import fits
+
+import matplotlib.pyplot as plt
+from matplotlib.colors import LogNorm
 
 
 def visualize_stars_on_iteration(new_valid_stars_list, iteration):
@@ -89,6 +94,43 @@ def display_epsf(epsf, iteration=None, threshold_fraction=None):
     plt.title("Initial ePSF")
     if iteration and threshold_fraction:
         plt.title(f"ePSF Iter {iteration} (Thresh: {threshold_fraction})")
+
+
+def plot_espf_model(epsf_data_filepath):
+    basename = os.path.basename(epsf_data_filepath)
+    # Load the 2D array from the built ePSF model file
+    epsf_data = fits.getdata(epsf_data_filepath)
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+
+    # Left Panel: Linear Min-Max Scaling
+    vmin_lin = np.nanmin(epsf_data)
+    vmax_lin = np.nanmax(epsf_data)
+    im1 = axes[0].imshow(
+        epsf_data,
+        origin="lower",
+        cmap="viridis",
+        vmin=vmin_lin,
+        vmax=vmax_lin,
+    )
+    axes[0].set_title(f"{basename}\nLinear Min-Max Scaling")
+    fig.colorbar(im1, ax=axes[0], fraction=0.046, pad=0.04)
+
+    # Right Panel: Log Scaling
+    # We must ensure the minimum value is strictly positive for LogNorm.
+    vmax_log = vmax_lin
+    vmin_log = max(vmax_log * 1e-4, 1e-8)  # Limit dynamic range safely above 0
+
+    im2 = axes[1].imshow(
+        epsf_data,
+        origin="lower",
+        cmap="viridis",
+        norm=LogNorm(vmin=vmin_log, vmax=vmax_log),
+    )
+    axes[1].set_title(f"{basename}\nLog Scaling")
+    fig.colorbar(im2, ax=axes[1], fraction=0.046, pad=0.04)
+
+    plt.tight_layout()
 
 
 def run_qa(builder, outdir, show=False, save=True):

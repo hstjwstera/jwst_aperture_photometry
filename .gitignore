@@ -21,3 +21,4 @@ dist/
 scripts/epsf_config.py
 scripts/epsf_creation.py
 .venv/
+epsf.toml

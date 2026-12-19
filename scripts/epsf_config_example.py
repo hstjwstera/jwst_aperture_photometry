@@ -1,3 +1,3 @@
-wdir = "/content/drive/Shareddrives/PHANGS/scratch/JWST_TECHNICAL_WORK/v4p1_beta/2107"
+wdir = "path/to/working/directory"
 # Note: Colab mounts shared drives as 'Shareddrives' (lowercase 'd')
-drive_dir = "/content/drive/Shareddrives/PHANGS/scratch/TEMPORARY_FOR_SHARING_OF_FILES/for_Dave/"
+drive_dir = "path/to/google/drive/directory/"
