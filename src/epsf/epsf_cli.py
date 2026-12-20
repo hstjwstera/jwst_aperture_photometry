@@ -286,33 +286,34 @@ if __name__ == "__main__":
     config_file = args.config
 
     config = read_config(config_file)
-    if config.get("example", False) and args.clean:
+    if config.get("example", True) and args.clean:
         print("Cleaning up files produced by the example run...")
         subprocess.run(["rm", "-rf", "data/epsf"])
+        # remove data/ too, but only if it is empty now
+        try:
+            os.rmdir("data")
+        except OSError:
+            pass
         print("Cleanup complete.")
 
     if args.colab:
         # In Colab, download the data from MAST or Drive
         if config.get("paths", {}).get("drive_input_dir"):
+            print("Downloading data from Google Drive...")
             download_data_from_drive(
                 config.get("galaxies", []),
                 config.get("band_patterns", {}).keys(),
                 config.get("paths", {}).get("wdir", "data/epsf"),
                 config.get("paths", {}).get("drive_input_dir"),
             )
-        else:
-            download_data(
-                config.get("galaxies", []),
-                config.get("band_patterns", {}).keys(),
-                config.get("paths", {}).get("wdir", "data/epsf"),
-            )
 
-    download_data(
-        config.get("galaxies", []),
-        config.get("band_patterns", {}).keys(),
-        config.get("paths", {}).get("wdir", "data/epsf"),
-    )
+    if (not args.clean) and (not args.colab):
+        download_data(
+            config.get("galaxies", []),
+            config.get("band_patterns", {}).keys(),
+            config.get("paths", {}).get("wdir", "data/epsf"),
+        )
 
-    process_config(config)
+        process_config(config)
 
     # plt.show()
