@@ -128,18 +128,18 @@ def load_data(filepath):
                     err_data = np.nan_to_num(hdu.data, nan=0.0)
                     print(f"Found error extension: {hdu.name}")
                     break
-            if err_data is None and len(hdul) > 1:
-                # Fallback to check other extensions for 2D error maps
-                for hdu in hdul:
-                    if (
-                        hdu.data is not None
-                        and hdu.data.ndim == 2
-                        and hdu.name
-                        and "ERR" in hdu.name.upper()
-                    ):
-                        err_data = np.nan_to_num(hdu.data, nan=0.0)
-                        print(f"Found error extension: {hdu.name}")
-                        break
+        if err_data is None and len(hdul) > 1:
+            # Fallback to check other extensions for 2D error maps
+            for hdu in hdul:
+                if (
+                    hdu.data is not None
+                    and hdu.data.ndim == 2
+                    and hdu.name
+                    and "ERR" in hdu.name.upper()
+                ):
+                    err_data = np.nan_to_num(hdu.data, nan=0.0)
+                    print(f"Found error extension: {hdu.name}")
+                    break
     return img, err_data, w
 
 
@@ -689,7 +689,7 @@ def subtract_bkg_from_epsf(epsf, native_pixel_scale, oversampling_factor):
     y_grid, x_grid = np.mgrid[0 : native_psf.shape[0], 0 : native_psf.shape[1]]
     dist_arcsec = np.hypot(x_grid - cx, y_grid - cy) * pixel_scale_arcsec
 
-    # 20 WFC3 pixels here
+    # make sure that background level is 0 after 20 WFC3
     outer_mask = dist_arcsec > (20.0 * 0.03962)
     if np.any(outer_mask):
         bkg_mean, _, _ = sigma_clipped_stats(
@@ -844,7 +844,7 @@ class CustomEPSFBuilder:
             valid = validate_star(star_obj)
             if valid:
                 new_valid_stars_list.append(star_obj)
-                source_indices.append(s_idx)
+                source_indices.append(s.id_label - 1)
 
         if not new_valid_stars_list:
             print("All stars were completely masked out! Stopping iterations.")
@@ -927,6 +927,7 @@ class CustomEPSFBuilder:
         prev_epsf_data = epsf.data.copy()
         # Keep track of which input stars map to final built stars
         final_stars_list = valid_stars_list
+        source_indices = [s.id_label - 1 for s in valid_stars_list]
 
         for iteration in range(1, max_masking_iters + 1):
             result = self._do_iteration(

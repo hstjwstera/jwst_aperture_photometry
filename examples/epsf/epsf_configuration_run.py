@@ -4,6 +4,7 @@ import shutil
 import tomllib
 import argparse
 import glob
+import subprocess
 
 import matplotlib.pyplot as plt
 
@@ -37,7 +38,7 @@ def unpack_files(band_patterns, galaxy, wdir):
         print("Unpacking tar files from Drive...")
         tar_file = os.path.join(wdir, f"{galaxy}_2107_jwst_images.tar.gz")
         if os.path.exists(tar_file):
-            os.system(f"cd {wdir} && tar -xf {tar_file}")
+            subprocess.run(["tar", "-xf", tar_file], cwd=wdir)
 
 
 def get_band_file(pattern):
@@ -88,6 +89,7 @@ def process_band(
         run_qa(builder, wdir)
     except Exception as e:
         print(f"Error processing {band} for {galaxy}: {e}")
+        return 0
     return 1
 
 
@@ -114,7 +116,13 @@ def process_config(config):
             oversampling_factor=oversampling_factor,
         )
 
-    compress_and_transfer_epsf(wdir, drive_dir, tar_filename, local_tar_path)
+    compress_and_transfer_epsf(
+        wdir,
+        drive_dir,
+        tar_filename,
+        local_tar_path,
+        save=config.get("qa", {}).get("show_plots", True),
+    )
 
 
 # TODO dangerous behavior: this will delete ePSF from a previous run
@@ -145,7 +153,9 @@ def process_galaxy(
         )
 
 
-def compress_and_transfer_epsf(wdir, drive_dir, tar_filename, local_tar_path):
+def compress_and_transfer_epsf(
+    wdir, drive_dir, tar_filename, local_tar_path, save=True
+):
     oversampled_files = sorted(
         glob.glob(os.path.join(wdir, "*_epsf_*_oversampled*.fits"))
     )
@@ -164,7 +174,7 @@ def compress_and_transfer_epsf(wdir, drive_dir, tar_filename, local_tar_path):
         # 1. Create the tarfile in /content/
         with tarfile.open(local_tar_path, "w:gz") as tar:
             for f in epsf_files:
-                tar.add(f)
+                tar.add(f, arcname=os.path.basename(f))
         print(f"Successfully created local tarfile: {local_tar_path}")
 
         # 2. Copy to the Drive destination (skipped if drive_dir is empty)
@@ -180,6 +190,10 @@ def compress_and_transfer_epsf(wdir, drive_dir, tar_filename, local_tar_path):
     for epsf_file in oversampled_files:
         plot_espf_model(
             epsf_file,
+            save=save,
+            outdir=wdir,
+            galaxy=os.path.basename(epsf_file).split("_")[0],
+            band=os.path.basename(epsf_file).split("_")[2],
         )
 
 
@@ -201,6 +215,7 @@ if __name__ == "__main__":
         default="examples/epsf/epsf.toml",
         help="Path to the configuration TOML file.",
     )
+
     args = parser.parse_args()
     config_file = args.config
 

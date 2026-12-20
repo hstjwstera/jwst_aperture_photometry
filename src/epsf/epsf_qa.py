@@ -96,7 +96,7 @@ def display_epsf(epsf, iteration=None, threshold_fraction=None):
         plt.title(f"ePSF Iter {iteration} (Thresh: {threshold_fraction})")
 
 
-def plot_espf_model(epsf_data_filepath):
+def plot_espf_model(epsf_data_filepath, save, outdir, galaxy, band):
     basename = os.path.basename(epsf_data_filepath)
     # Load the 2D array from the built ePSF model file
     epsf_data = fits.getdata(epsf_data_filepath)
@@ -129,8 +129,13 @@ def plot_espf_model(epsf_data_filepath):
     )
     axes[1].set_title(f"{basename}\nLog Scaling")
     fig.colorbar(im2, ax=axes[1], fraction=0.046, pad=0.04)
-
     plt.tight_layout()
+
+    if save:
+        plt.savefig(
+            f"{outdir}/{galaxy}_{band}_epsf.png",
+            dpi=200,
+        )
 
 
 def run_qa(builder, outdir, show=False, save=True):
