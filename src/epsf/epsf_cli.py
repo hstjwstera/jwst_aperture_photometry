@@ -288,7 +288,9 @@ if __name__ == "__main__":
     config = read_config(config_file)
     if config.get("example", True) and args.clean:
         print("Cleaning up files produced by the example run...")
-        subprocess.run(["rm", "-rf", "data/epsf"])
+        subprocess.run(
+            ["rm", "-rf", config.get("paths", {}).get("wdir", "data/epsf")]
+        )
         # remove data/ too, but only if it is empty now
         try:
             os.rmdir("data")
