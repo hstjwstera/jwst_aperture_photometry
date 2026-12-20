@@ -9,8 +9,8 @@ import subprocess
 import matplotlib.pyplot as plt
 from astroquery.mast import Observations
 
-from src.epsf.epsf import CustomEPSFBuilder
-from src.epsf.epsf_qa import run_qa
+from epsf.epsf import CustomEPSFBuilder
+from epsf.epsf_qa import run_qa
 
 
 # TODO dangerous behavior: this will delete ePSF from a previous run
