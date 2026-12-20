@@ -1,7 +1,6 @@
 import os
 
 import numpy as np
-from astropy.io import fits
 
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
@@ -22,8 +21,9 @@ def visualize_stars_on_iteration(new_valid_stars_list, iteration):
         axes[idx].axis("off")
     for ax in axes[n_show:]:
         ax.axis("off")
-    plt.suptitle(f"Random Masked Cutouts - Iteration {iteration}")
-    plt.tight_layout()
+    fig.suptitle(f"Random Masked Cutouts - Iteration {iteration}")
+    fig.tight_layout()
+    return fig
 
 
 def visualize_valid_stars(
@@ -83,24 +83,22 @@ def visualize_valid_stars(
         axes[idx].axis("off")
     for ax in axes[len(valid_stars_list) :]:
         ax.axis("off")
-    plt.suptitle("Initial Valid Cutouts (Before Masking)", y=1.02)
-    plt.tight_layout()
+    fig.suptitle("Initial Valid Cutouts (Before Masking)", y=1.02)
+    fig.tight_layout()
+    return fig
 
 
 def display_epsf(epsf, iteration=None, threshold_fraction=None):
     # Display initial ePSF
-    plt.figure(figsize=(4, 4))
-    plt.imshow(epsf, origin="lower", cmap="viridis")
-    plt.title("Initial ePSF")
+    fig, ax = plt.subplots(figsize=(4, 4))
+    ax.imshow(epsf, origin="lower", cmap="viridis")
+    ax.set_title("Initial ePSF")
     if iteration and threshold_fraction:
-        plt.title(f"ePSF Iter {iteration} (Thresh: {threshold_fraction})")
+        ax.set_title(f"ePSF Iter {iteration} (Thresh: {threshold_fraction})")
+    return fig
 
 
-def plot_espf_model(epsf_data_filepath, save, outdir, galaxy, band):
-    basename = os.path.basename(epsf_data_filepath)
-    # Load the 2D array from the built ePSF model file
-    epsf_data = fits.getdata(epsf_data_filepath)
-
+def plot_epsf_model(epsf_data, title):
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
 
     # Left Panel: Linear Min-Max Scaling
@@ -113,7 +111,7 @@ def plot_espf_model(epsf_data_filepath, save, outdir, galaxy, band):
         vmin=vmin_lin,
         vmax=vmax_lin,
     )
-    axes[0].set_title(f"{basename}\nLinear Min-Max Scaling")
+    axes[0].set_title(f"{title}\nLinear Min-Max Scaling")
     fig.colorbar(im1, ax=axes[0], fraction=0.046, pad=0.04)
 
     # Right Panel: Log Scaling
@@ -127,35 +125,50 @@ def plot_espf_model(epsf_data_filepath, save, outdir, galaxy, band):
         cmap="viridis",
         norm=LogNorm(vmin=vmin_log, vmax=vmax_log),
     )
-    axes[1].set_title(f"{basename}\nLog Scaling")
+    axes[1].set_title(f"{title}\nLog Scaling")
     fig.colorbar(im2, ax=axes[1], fraction=0.046, pad=0.04)
-    plt.tight_layout()
-
-    if save:
-        plt.savefig(
-            f"{outdir}/{galaxy}_{band}_epsf.png",
-            dpi=200,
-        )
+    fig.tight_layout()
+    return fig
 
 
-def run_qa(builder, outdir, show=False, save=True):
+def emit(fig, name, outdir=None, show=False):
+    """Save and/or show a figure, then always close it."""
+    if outdir:
+        fig.savefig(os.path.join(outdir, name), dpi=120)
+    if not show:
+        plt.close(fig)
+
+
+def run_qa(builder, outdir=None, show=False):
+    """Make every QA figure for a built builder.
+
+    outdir: folder for the PNGs (None: do not save).
+    show: open each figure in a window (interactive runs only).
+    """
+    if outdir:
+        os.makedirs(outdir, exist_ok=True)
+    prefix = f"{builder.galaxy}_{builder.band}"
     ctx = builder.plot_context
     for h in builder.history:
-        if h["iteration"] == 0:
-            visualize_valid_stars(
+        n = h["iteration"]
+        if n == 0:
+            fig = visualize_valid_stars(
                 h["stars"],
                 ctx["all_sources_x"],
                 ctx["all_sources_y"],
                 ctx["cutout_size"],
             )
         else:
-            visualize_stars_on_iteration(h["stars"], h["iteration"])
-        display_epsf(h["epsf_data"], h["iteration"], h["threshold_fraction"])
-        # save each figure, then close it
-        if save:
-            plt.savefig(
-                f"{outdir}/{builder.galaxy}_{builder.band}_iter{h['iteration']}.png",
-                dpi=120,
-            )
+            fig = visualize_stars_on_iteration(h["stars"], n)
+        emit(fig, f"{prefix}_iter{n}_stars.png", outdir, show)
+
+        fig = display_epsf(h["epsf_data"], n, h["threshold_fraction"])
+        emit(fig, f"{prefix}_iter{n}_epsf.png", outdir, show)
+
+    fig = plot_epsf_model(
+        builder.epsf.data, f"{builder.galaxy} {builder.band}"
+    )
+    emit(fig, f"{prefix}_final_epsf.png", outdir, show)
     if show:
         plt.show()
+        plt.close("all")

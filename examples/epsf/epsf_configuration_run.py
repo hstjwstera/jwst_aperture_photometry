@@ -9,7 +9,7 @@ import subprocess
 import matplotlib.pyplot as plt
 
 from src.epsf.epsf import CustomEPSFBuilder
-from src.epsf.epsf_qa import run_qa, plot_espf_model
+from src.epsf.epsf_qa import run_qa
 
 
 # TODO dangerous behavior: this will delete ePSF from a previous run
@@ -63,7 +63,13 @@ def get_configuration(band, instrumental):
 
 
 def process_band(
-    band, pattern, galaxy, wdir, instrumental, oversampling_factor=2
+    band,
+    pattern,
+    galaxy,
+    wdir,
+    instrumental,
+    qa,
+    oversampling_factor=2,
 ):
     cutout_size, native_pixel_scale = get_configuration(band, instrumental)
     filepath = get_band_file(pattern)
@@ -80,13 +86,18 @@ def process_band(
             band=band,
             galaxy=galaxy,
             wdir=wdir,
-            keep_history=True,
+            keep_history=qa.get("keep_history", False),
         )
         if builder is None:
             return 0
         builder.build_epsf()
         builder.save_results()
-        run_qa(builder, wdir)
+        if qa.get("make_plots", False):
+            run_qa(
+                builder,
+                outdir=os.path.join(wdir, "qa"),
+                show=qa.get("show_plots", False),
+            )
     except Exception as e:
         print(f"Error processing {band} for {galaxy}: {e}")
         return 0
@@ -96,10 +107,11 @@ def process_band(
 def process_config(config):
     galaxy_list = config.get("galaxies", [])
     wdir = config.get("paths", {}).get("wdir", "data/epsf")
-    drive_dir = config.get("paths", {}).get("drive_dir", wdir)
+    drive_dir = config.get("paths", {}).get("drive_dir", "")
     band_pattern_ini = config.get("band_patterns", {})
     instrumental = config.get("instrumental", {})
     oversampling_factor = config.get("epsf", {}).get("oversampling_factor", 2)
+    qa = config.get("qa", {})
     tar_filename = config.get("epsf", {}).get(
         "tar_filename", "all_epsf_files.tar.gz"
     )
@@ -113,21 +125,16 @@ def process_config(config):
             wdir,
             band_pattern_ini,
             instrumental,
+            qa,
             oversampling_factor=oversampling_factor,
         )
 
-    compress_and_transfer_epsf(
-        wdir,
-        drive_dir,
-        tar_filename,
-        local_tar_path,
-        save=config.get("qa", {}).get("show_plots", True),
-    )
+    compress_and_transfer_epsf(wdir, drive_dir, tar_filename, local_tar_path)
 
 
 # TODO dangerous behavior: this will delete ePSF from a previous run
 def process_galaxy(
-    galaxy, wdir, band_pattern_ini, instrumental, oversampling_factor=2
+    galaxy, wdir, band_pattern_ini, instrumental, qa, oversampling_factor=2
 ):
     handle_previous_run(wdir, galaxy)
 
@@ -149,20 +156,12 @@ def process_galaxy(
             galaxy,
             wdir,
             instrumental,
+            qa,
             oversampling_factor=oversampling_factor,
         )
 
 
-def compress_and_transfer_epsf(
-    wdir, drive_dir, tar_filename, local_tar_path, save=True
-):
-    oversampled_files = sorted(
-        glob.glob(os.path.join(wdir, "*_epsf_*_oversampled*.fits"))
-    )
-
-    if not oversampled_files:
-        print("No oversampled ePSF files found.")
-
+def compress_and_transfer_epsf(wdir, drive_dir, tar_filename, local_tar_path):
     # Identify all ePSF fits files
 
     epsf_files = glob.glob(os.path.join(wdir, "*_epsf*.fits"))
@@ -185,16 +184,6 @@ def compress_and_transfer_epsf(
             print(f"Copying to Drive: {drive_tar_path}")
             shutil.copy2(local_tar_path, drive_tar_path)
         print("Done!")
-
-    # Plot the oversampled ePSF models
-    for epsf_file in oversampled_files:
-        plot_espf_model(
-            epsf_file,
-            save=save,
-            outdir=wdir,
-            galaxy=os.path.basename(epsf_file).split("_")[0],
-            band=os.path.basename(epsf_file).split("_")[2],
-        )
 
 
 def read_config(config_file):
