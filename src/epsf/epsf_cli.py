@@ -314,6 +314,6 @@ if __name__ == "__main__":
             config.get("paths", {}).get("wdir", "data/epsf"),
         )
 
-        process_config(config)
+    process_config(config)
 
     # plt.show()
