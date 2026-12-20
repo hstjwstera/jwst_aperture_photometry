@@ -286,7 +286,7 @@ if __name__ == "__main__":
     config_file = args.config
 
     config = read_config(config_file)
-    if config.get("example", True) and args.clean:
+    if config.get("example", False) and args.clean:
         print("Cleaning up files produced by the example run...")
         subprocess.run(
             ["rm", "-rf", config.get("paths", {}).get("wdir", "data/epsf")]
@@ -316,6 +316,7 @@ if __name__ == "__main__":
             config.get("paths", {}).get("wdir", "data/epsf"),
         )
 
-    process_config(config)
+    if not args.clean:
+        process_config(config)
 
     # plt.show()

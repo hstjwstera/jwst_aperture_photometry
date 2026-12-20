@@ -1,5 +1,5 @@
 # This is an example configuration file for the ePSF pipeline. 
-# This setting is used by examples/epsf/epsf_configuration_run.py only
+# This setting is used by src/epsf/epsf_cli.py only
 # to demonstrate how to run the pipeline.
 example = true
 
