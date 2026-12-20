@@ -1,0 +1,90 @@
+# This is an example configuration file for the ePSF pipeline. 
+# This setting is used by examples/epsf/epsf_configuration_run.py only
+# to demonstrate how to run the pipeline.
+example = true
+
+# Copy this file, rename it, and edit for your machine.
+
+# first 19 galaxies from the PHANGS-JWST sample, for testing
+# galaxies = [
+#     "ic5332", "ngc0628", "ngc1087", "ngc1300", "ngc1365", "ngc1385", 
+#     "ngc1433", "ngc1512", "ngc1566", "ngc1672", "ngc2835", "ngc3351", 
+#     "ngc3627", "ngc4254", "ngc4303", "ngc4321", "ngc4535", "ngc5068", 
+#     "ngc7496",
+# ]
+
+# Galaxies to process
+galaxies = ["ic5332"]
+
+# Bands to build an ePSF for. Each needs an image whose filename contains
+# the galaxy name and the band name, e.g. *ic5332*f200w*.fits
+bands = ["F200W", "F300M", "F335M"]
+
+[paths]
+# Folder on the Colab disk (fast, but erased when the runtime restarts):
+# the input images are unpacked here and ePSF outputs are written here too.
+wdir = "/content/epsf"
+# Folder on Drive with the input {galaxy}_2107_jwst_images.tar.gz files
+# (used by download_data_from_drive)
+drive_input_dir = "/content/drive/Shareddrives/PHANGS/scratch/JWST_TECHNICAL_WORK/v4p1_beta/2107/"
+# Folder on Drive where the final tarball of ePSF files is copied, so the
+# results survive the runtime; keep empty to skip this step
+drive_dir = ""
+
+[epsf]
+oversampling_factor = 2 # ePSF oversampling relative to the native pixel
+max_stars = 250         # brightest Cat 1 stars used for the stack
+
+[band_patterns]
+F200W = "*{galaxy}*[Ff]200[Ww]*.fits"
+F300M = "*{galaxy}*[Ff]300[Mm]*.fits"
+F335M = "*{galaxy}*[Ff]335[Mm]*.fits"
+
+# instrument specific settings, by detector channel
+[instrumental.nircam_sw]
+# FYI: the full list of small pixel scale bands is:
+# F070W, F090W, F115W, F140M, F150W, F150W2, F162M,
+# F164N, F182M, F187N, F200W, F210M, F212N
+bands = ["F200W"]
+cutout_size = 31
+pixel_scale = 0.031
+
+[instrumental.nircam_lw]
+# FYI: the full list of large pixel scale bands is: 
+# F250M, F277W, F300M, F322W2, F323N, F335M, F356W, 
+# F360M, F405N, F410M, F430M, F444W, F460M, F466N, F470N, F480M
+bands = ["F300M", "F335M"]
+cutout_size = 19
+pixel_scale = 0.063
+
+[qa]
+# keep_history records every iteration so the QA plots can be made afterwards.
+# Leave it false for production runs.
+keep_history = true
+make_plots = true
+show_plots = false  # true: open windows; false: only save PNGs
+
+
+# Optional groups: galaxies that share settings. Members of a group are
+# processed too, so each galaxy name appears only once in the whole file
+# (either in "galaxies" above, or in one group). Keys: "bands" and any key
+# of [epsf]. A galaxy may belong to at most one group.
+#
+# [[group]]
+# galaxies = ["ngc1087", "ngc1300", "ngc1365"]
+# bands = ["F200W", "F335M"]
+#
+# [[group]]
+# galaxies = ["ngc4254", "ngc4303"]
+# oversampling_factor = 4
+#
+# Optional per-galaxy overrides. List only what differs; everything else is
+# inherited. Priority, lowest to highest: defaults < group < override.
+# An override only changes a galaxy that is already processed (listed in
+# "galaxies" or in a group); it does not add one.
+#
+# [override.ngc1365]
+# bands = ["F200W", "F300M", "F335M"]   # its group uses two bands; this one wants all three
+#
+# [override.ic5332]
+# oversampling_factor = 4

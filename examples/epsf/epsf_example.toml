@@ -1,5 +1,9 @@
-# Example configuration for the ePSF pipeline (scripts/epsf_configuration_run.py)
-# Copy this file, rename it, and edit the paths for your machine.
+# This is an example configuration file for the ePSF pipeline. 
+# This setting is used by examples/epsf/epsf_configuration_run.py only
+# to demonstrate how to run the pipeline.
+example = true
+
+# Copy this file, rename it, and edit for your machine.
 
 # first 19 galaxies from the PHANGS-JWST sample, for testing
 # galaxies = [
@@ -20,9 +24,12 @@ bands = ["F200W", "F300M", "F335M"]
 # Folder with the input images; ePSF outputs are written here too.
 # A relative path is resolved from where you start the script.
 wdir = "data/epsf"
+# Folder with the input {galaxy}_2107_jwst_images.tar.gz files
+# (used by download_data_from_drive)
+drive_input_dir = ""
 # Folder where the final tarball of ePSF files is copied 
 # keep empty to skip this step
-drive_dir = "data/epsf/for_sharing"
+drive_dir = ""
 
 [epsf]
 oversampling_factor = 2 # ePSF oversampling relative to the native pixel

@@ -7,6 +7,7 @@ import glob
 import subprocess
 
 import matplotlib.pyplot as plt
+from astroquery.mast import Observations
 
 from src.epsf.epsf import CustomEPSFBuilder
 from src.epsf.epsf_qa import run_qa
@@ -193,6 +194,71 @@ def read_config(config_file):
     return config
 
 
+# NOTE This function is used for example purposes only.
+# It is not part of the main ePSF pipeline.
+def download_data(galaxies, bands, wdir):
+    """Download PHANGS-JWST images (*_img.fits) from MAST into wdir."""
+    # obs_id looks like hlsp_phangs-jwst_jwst_nircam_ic5332_f200w_v1p1
+    obs = Observations.query_criteria(provenance_name="PHANGS-JWST")
+    wanted = {(g.lower(), b.lower()) for g in galaxies for b in bands}
+    keys = [tuple(obs_id.split("_")[4:6]) for obs_id in obs["obs_id"]]
+    selected = obs[[key in wanted for key in keys]]
+
+    missing = wanted - set(keys)
+    if missing:
+        print(f"Not available on MAST: {sorted(missing)}")
+    if len(selected) == 0:
+        return
+
+    products = Observations.get_product_list(selected)
+    # skip the huge *_tweakback.tar.gz products
+    is_image = [f.endswith("_img.fits") for f in products["productFilename"]]
+    products = products[is_image]
+    os.makedirs(wdir, exist_ok=True)
+    # check if some files already exist to avoid re-downloading
+    existing_files = glob.glob(os.path.join(wdir, "*_img.fits"))
+    # skip downloading for existing files
+    if existing_files:
+        existing_filenames = {os.path.basename(f) for f in existing_files}
+        products = products[
+            [f not in existing_filenames for f in products["productFilename"]]
+        ]
+    if len(products) == 0:
+        print("All requested images already exist in the working directory.")
+        return
+    print(f"Downloading {len(products)} images from MAST into {wdir}...")
+
+    Observations.download_products(products, download_dir=wdir, flat=True)
+
+
+def download_data_from_drive(galaxies, bands, wdir, drive_input_dir):
+    """Download PHANGS-JWST images from Google Drive into wdir."""
+    os.makedirs(wdir, exist_ok=True)
+    for galaxy in galaxies:
+        missing = []
+        for band in bands:
+            # F200W -> [Ff]200[Ww], so the band matches in any letter case
+            band_glob = "".join(
+                f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in band
+            )
+            if not get_band_file(
+                os.path.join(wdir, f"*{galaxy}*{band_glob}*.fits")
+            ):
+                missing.append(band)
+        if not missing:
+            print(f"{galaxy}: all requested images are already in {wdir}")
+            continue
+
+        tar_file = os.path.join(
+            drive_input_dir, f"{galaxy}_2107_jwst_images.tar.gz"
+        )
+        if not os.path.exists(tar_file):
+            print(f"{galaxy}: missing {missing}, but {tar_file} not found")
+            continue
+        print(f"{galaxy}: unpacking {tar_file} (missing {missing})...")
+        subprocess.run(["tar", "-xf", tar_file], cwd=wdir, check=True)
+
+
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(
@@ -201,14 +267,51 @@ if __name__ == "__main__":
     parser.add_argument(
         "--config",
         type=str,
-        default="examples/epsf/epsf.toml",
+        default="examples/epsf/epsf_example.toml",
         help="Path to the configuration TOML file.",
     )
+    parser.add_argument(
+        "--clean",
+        help="remove all the files produced by the script (for example file only)",
+        action="store_true",
+    )
 
+    parser.add_argument(
+        "--colab",
+        help="if set, the script will run in Google Colab environment",
+        action="store_true",
+    )
     args = parser.parse_args()
+
     config_file = args.config
 
     config = read_config(config_file)
+    if config.get("example", False) and args.clean:
+        print("Cleaning up files produced by the example run...")
+        subprocess.run(["rm", "-rf", "data/epsf"])
+        print("Cleanup complete.")
+
+    if args.colab:
+        # In Colab, download the data from MAST or Drive
+        if config.get("paths", {}).get("drive_input_dir"):
+            download_data_from_drive(
+                config.get("galaxies", []),
+                config.get("band_patterns", {}).keys(),
+                config.get("paths", {}).get("wdir", "data/epsf"),
+                config.get("paths", {}).get("drive_input_dir"),
+            )
+        else:
+            download_data(
+                config.get("galaxies", []),
+                config.get("band_patterns", {}).keys(),
+                config.get("paths", {}).get("wdir", "data/epsf"),
+            )
+
+    download_data(
+        config.get("galaxies", []),
+        config.get("band_patterns", {}).keys(),
+        config.get("paths", {}).get("wdir", "data/epsf"),
+    )
 
     process_config(config)
 
